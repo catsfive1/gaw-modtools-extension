@@ -25,7 +25,13 @@ const start = SRC.indexOf('async function batchDeathRow(usernames){');
 if (start < 0) { console.error('FATAL: batchDeathRow marker not found'); process.exit(2); }
 const end = SRC.indexOf('\n  }', start) + 4;
 if (end <= 3) { console.error('FATAL: batchDeathRow closing brace not found'); process.exit(2); }
-const fnSrc = SRC.slice(start, end) + '\n return batchDeathRow;';
+// Include the real selection helper so the test observes which accounts remain.
+const toggleStart = SRC.indexOf('function _triageToggleNames(names, on){');
+const toggleEnd = SRC.indexOf('\n  }', toggleStart);
+if (toggleStart < 0 || toggleEnd < 0) throw new Error('Missing selection helper');
+const toggleSrc = SRC.slice(toggleStart, toggleEnd + 4);
+
+const fnSrc = toggleSrc + '\n' + SRC.slice(start, end) + '\n return batchDeathRow;';
 
 function makeHarness(preloaded) {
   // preloaded: Set of usernames already "on Death Row" -- addToDeathRow
@@ -44,24 +50,24 @@ function makeHarness(preloaded) {
   function logAction(rec) { logCalls.push(rec); }
   function getUsersBanReason() { return 'test-reason'; }
   function snack(msg, tone) { snackCalls.push({ msg, tone }); }
-  let selectedCleared = false;
-  const triageSelected = { clear() { selectedCleared = true; } };
+  let saves = 0;
+  const triageSelected = new Set();
   let refreshed = 0;
   function refreshTriageConsole() { refreshed++; }
 
   const factory = new Function(
     'addToDeathRow', 'rosterSetStatus', 'logAction', 'getUsersBanReason',
-    'snack', 'triageSelected', 'refreshTriageConsole',
+    'snack', 'triageSelected', 'refreshTriageConsole', '_triageSelSave',
     fnSrc
   );
   const batchDeathRow = factory(
     addToDeathRow, rosterSetStatus, logAction, getUsersBanReason,
-    snack, triageSelected, refreshTriageConsole
+    snack, triageSelected, refreshTriageConsole, () => { saves++; }
   );
 
   return {
     batchDeathRow, snackCalls, statusCalls, logCalls,
-    get selectedCleared() { return selectedCleared; },
+    triageSelected, get saves() { return saves; },
     get refreshed() { return refreshed; },
   };
 }
@@ -112,8 +118,11 @@ function makeHarness(preloaded) {
 {
   const names = ['soloA', 'soloB'];
   const h = makeHarness();
+  for (const name of [...names, 'outside']) h.triageSelected.add(name);
   await h.batchDeathRow(names);
-  ck('triageSelected.clear() still called', h.selectedCleared === true);
+  ck('each processed selection is cleared', names.every(name => !h.triageSelected.has(name)));
+  ck('unrelated selection survives', h.triageSelected.size === 1 && h.triageSelected.has('outside'));
+  ck('selection persisted once', h.saves === 1);
   ck('refreshTriageConsole() still called', h.refreshed === 1);
 }
 

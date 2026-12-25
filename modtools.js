@@ -83,7 +83,14 @@
       const apply = () => {
         const onProfile = /^\/u\/[^/]/i.test(location.pathname) && !/^\/u\/c:/i.test(location.pathname);
         const onPost = location.pathname.includes('/p/');
-        const should = onProfile || onPost;
+        // v10.50.3: /search pages join the protected set. Search results are
+        // relevance-ordered and virtually always older than any age cutoff with
+        // score>0 — the upvote/age filter (this extension) AND the Awesomizer
+        // age filter both nuke the whole results list seconds after render.
+        // The CSS veto below beats .pe-hidden (display:none !important) too,
+        // so this one class also defends against the sibling extension.
+        const onSearch = /^\/search(\/|$)/i.test(location.pathname);
+        const should = onProfile || onPost || onSearch;
         document.body && document.body.classList.toggle('gam-protect-posts', should);
       };
       // The style itself. !important on every declaration; covers every hide
@@ -929,6 +936,12 @@
         const oldBar=document.getElementById('gam-status-bar');
         if(oldBar) oldBar.remove();
         try{ buildStatusBar(); }catch(e){}
+        // v10.50.4: keep degraded extras alive across SPA navs — the bare
+        // rebuild above drops the AUTH chip + time filter while auth is
+        // still offline (_gamAuthFailedReason set by init's gate-fail branch).
+        if (typeof _gamAuthFailedReason === 'string' && _gamAuthFailedReason) {
+          try { _applyDegradedBarExtras(_gamAuthFailedReason); } catch(e){}
+        }
       }, 800);
     }
 
@@ -1892,6 +1905,14 @@
     // a mod turn it OFF. Does NOT affect the user-initiated "Run rules now"
     // button or the Add-Pattern immediate-apply, which always run on click.
     autoRunRulesOnLoad: true,
+    // v10.50.6: automatic cluster bans on /users. A "cluster" is 3+ accounts
+    // registered from the SAME address (identical IP hash). autoBanClusters is
+    // the on/off; autoBanClustersMode is 'now' (queued with a 20s undo window,
+    // then banned for real) or 'dr' (plain Death Row, defaultDeathRowHours).
+    autoBanClusters: true,
+    autoBanClustersMode: 'now',
+    // (the automatic ban only takes cluster accounts registered within the
+    // last 30 days -- CLUSTER_AUTOBAN_MAX_AGE_MS; older ones wait in the tree)
     // v5.4.1: Auto-Tard patterns. Same shape as DR rules (minus hours) — pattern-based
     // usernames that should always be flagged into Possible Tards regardless of signals.
     // Each rule: { pattern: '.*Fed.*', reason: 'auto: fed pattern', enabled: true, added: ISO }
@@ -5467,7 +5488,11 @@
     // v10.36.8 - "pick up where I left off": personal reviewed/skip bookmark,
     // separate from roster.status so it never touches moderation decisions
     // or the HI-1/audit-relevant status machinery.
-    SEEN:'gam_reviewed_seen'
+    SEEN:'gam_reviewed_seen',
+    // v10.50.6: the mod's hand-picked /users batch selection (survives reloads)
+    // and the per-address record of automatic cluster bans.
+    TRIAGE_SEL:'gam_triage_selection',
+    CLUSTER_AUTO:'gam_cluster_autoban'
   };
   const STORAGE_MAX = 500;
 
@@ -6016,6 +6041,18 @@
       try { snack('↩ Restored ' + last.target + ' from Death Row', 'success'); } catch(_){}
       try { logAction({ type: 'undo-dr-add', user: last.target, source: 'undo' }); } catch(_){}
       try { if (typeof refreshTriageConsole === 'function') refreshTriageConsole(); } catch(_){}
+    } else if (last.type === 'cluster-autoban') {
+      // v10.50.6: ONE entry per automatic cluster-ban run, carrying that
+      // run's accounts. Waiting ones are pulled back, executed ones UNBANNED
+      // for real (same contract as an executed dr-add above). The address is
+      // marked undone so the next page load does not simply auto-ban it again
+      // -- an undo has to stick. Works from any page: the record is re-read
+      // from storage, and the accounts come from the entry itself.
+      const _p = last.payload || {};
+      const _out = await _clusterAutoUndo(Array.isArray(_p.hashes) ? _p.hashes : [], 'ctrl-z', Array.isArray(_p.targets) ? _p.targets : null);
+      if (!_out || (!_out.pulled && !_out.unbanned && !_out.stuck.length && !_out.busy)){
+        try { snack('Nothing to undo -- those accounts are no longer on Death Row', 'info'); } catch(_){}
+      }
     } else if (last.type === 'dr-remove') {
       // AF-34 (Rule 101): undo DR remove -- re-add the user to Death Row
       // CRITICAL FIX: addToDeathRow signature is (username, delayMs, reason, opts).
@@ -6042,6 +6079,9 @@
     if (last && last.type === 'dr-add') {
       _undoBtnEl.style.opacity = '1';
       _undoBtnEl.title = '↩ Undo: removed ' + last.target + ' from Death Row';
+    } else if (last && last.type === 'cluster-autoban') {
+      _undoBtnEl.style.opacity = '1';
+      _undoBtnEl.title = '↩ Undo: pull back the automatic cluster ban (' + (last.target || '') + ')';
     } else if (last) {
       _undoBtnEl.style.opacity = '1';
       _undoBtnEl.title = '↩ Undo: ' + last.type + ' ' + (last.target || '');
@@ -9758,6 +9798,7 @@
     let _batchAttempted = 0;
     const _batchFailed = [];
     let _batchStopped = false;
+    let _batchWithdrawn = 0;   // v10.50.6: no longer due before their turn
     globalThis._drCancelRequested = false; // P0 STOP: fresh flag per batch
     for(const inmate of ready){
       if (globalThis._drCancelRequested === true) { _batchStopped = true; break; } // P0 STOP: checked between inmates
@@ -9778,6 +9819,15 @@
         continue;
       }
       try {
+        // v10.50.6: re-read under the lock just claimed. The list was read
+        // ONCE at the top; an Undo, a removal by hand, or another tab's reaper
+        // having finished this account first must win over that snapshot.
+        let _stillQueued = false;
+        try {
+          const _k = String(inmate.username).toLowerCase();
+          _stillQueued = getDeathRow().some(d => String(d.username).toLowerCase() === _k && d.status === 'waiting' && d.executeAt <= Date.now());
+        } catch(_) { _stillQueued = true; }
+        if (!_stillQueued){ console.info('[DR] no longer due before its turn, skipping', inmate.username); _batchWithdrawn++; continue; }
         const ok=await executeBan(inmate.username, inmate.reason, 0);
         if(ok){
           // v8.6.7: mark executed BEFORE any other awaitable so a verifyBan
@@ -9846,6 +9896,8 @@
       snack('Death Row run stopped by mod — ' + (_batchTotal - _batchAttempted) + ' still queued', 'info');
     }
     if (IS_USERS_PAGE && typeof refreshTriageConsole === 'function') refreshTriageConsole();
+    try { if (_batchWithdrawn > 0) snack(`${_batchWithdrawn} account${_batchWithdrawn===1?'':'s'} pulled off Death Row before ${_batchWithdrawn===1?'its':'their'} turn -- not banned`, 'info'); } catch(_){}
+    try { if (typeof _clusterAutoFinalize === 'function') _clusterAutoFinalize(); } catch(_){}
   }
 
   // ╔══════════════════════════════════════════════════════════════════╗
@@ -13767,7 +13819,7 @@ Analyze this comment against the community rules. Then write a brief, profession
       ['\u{21A9}\u{FE0F} Click the reply arrow', 'Open Mod Console \u2192 Message tab. Templates included.'],
       ['\u{1F6E1} Action strip on posts', 'Quick-Remove (pick violation), Flair (dropdown), Ban Author.'],
       ['Hover any username', 'Pop-up shows last 25 comments score & trouble words.'],
-      ['/users', 'Triage Console: batch ban, Death Row, suspicious filter, cluster alerts.'],
+      ['/users', 'Triage Console: batch ban, Death Row, suspicious filter, IP-cluster tree + auto-ban on load.'],
       ['/ban', 'Filter search + one-click unban per row.'],
     ];
     const vList = el('div', { cls:'gam-help-visual' });
@@ -16336,6 +16388,22 @@ Analyze this comment against the community rules. Then write a brief, profession
   let triageSelected = new Set();
   let triageFilter = 'all';
   let triagePopover = null;
+  // v10.50.6: the batch selection is STICKY. Every change goes through the
+  // helpers below, which also persist it (K.TRIAGE_SEL), so a reload, a filter
+  // change, a console re-mount or an automatic action can never drop an
+  // account the mod picked by hand. Commander, 2026-12-01: "Do not remove or
+  // disappear IDs that I have selected for ban." The ONLY things that empty
+  // it on purpose are _triageSelClear() (the Cancel button, or a batch action
+  // made from the selection itself) and _triageToggleNames(names, false) for
+  // exactly the accounts an action consumed.
+  function _triageSelSave(){ try { lsSet(K.TRIAGE_SEL, [...triageSelected]); } catch(_){} }
+  function _triageSelAdd(name){ if (!name) return; triageSelected.add(name); _triageSelSave(); }
+  function _triageSelDelete(name){ if (!name) return; triageSelected.delete(name); _triageSelSave(); }
+  function _triageSelClear(){ triageSelected.clear(); _triageSelSave(); }
+  function _triageSelRestore(){
+    const saved = lsGet(K.TRIAGE_SEL, []);
+    triageSelected = new Set(Array.isArray(saved) ? saved.filter(n => typeof n === 'string' && n) : []);
+  }
   // v10.36.12: last-run tracker for the auto-DR rules engine, so a clean
   // (0-match) automatic run is VISIBLE proof the engine is alive instead of
   // looking identical to it never having run. Set inside applyAutoDeathRowRules.
@@ -16432,6 +16500,8 @@ Analyze this comment against the community rules. Then write a brief, profession
     }
     // v10.48.0: registration-burst detection (opt-in toast, never auto-DRs).
     if (newUsernames.length > 0) detectRegistrationBursts(newUsernames);
+    // v10.50.6: fresh accounts may have completed an IP cluster.
+    if (added > 0) scheduleClusterAutoBan('ingest');
     return added;
   }
 
@@ -16944,6 +17014,735 @@ Analyze this comment against the community rules. Then write a brief, profession
     return ipMap;
   }
 
+  // v10.50.6 IP CLUSTERS -- one tree, auto-ban on load, nothing lost.
+  // What a cluster IS: GAW's /users "address" column is a 32-hex IP hash, so
+  // accounts with an IDENTICAL hash registered from the same address. The
+  // older code keyed clusters on ipHash.split('.')[0..1] -- a no-op on a hex
+  // string that happens to give the right answer -- and then labelled the
+  // result an "IP range". getClusterGroups() below says what it does.
+  const CLUSTER_MIN = 3;
+  // Glitch guard, not a judgement call. A raid runs ~10-40 accounts per
+  // address. Anything bigger is a shared exit node (VPN, campus, CGNAT) or a
+  // broken scrape handing every row the same hash -- HELD for the tree, never
+  // auto-banned.
+  const CLUSTER_AUTOBAN_MAX = 60;
+  // Undo window between "queued by auto-ban" and the ban POST -- the same 20s
+  // a hand-placed Death Row click gets.
+  const CLUSTER_AUTOBAN_GRACE_MS = 20 * 1000;
+  // Only FRESH registrations are banned automatically. An account that has
+  // sat in a cluster for over a month without anyone banning it is not a
+  // burst -- it may well be a household -- so it is left for the tree and the
+  // mod's two-click "Select all -> Ban all now". A re-registering alt is
+  // always fresh, so that case is still caught the moment it appears.
+  const CLUSTER_AUTOBAN_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
+  const _CLUSTER_IP_HASH_RE = /^[0-9a-f]{32}$/i;
+  const _CLUSTER_JUST_JOINED_RE = /^\s*(moments?|just now|0\s*(minutes?|mins?|seconds?|secs?)|less than a minute)\b/i;
+  // hash -> { hash, at, state, mode, n, targets:[{u, prev}], verify }
+  // state: armed -> executed | failed | undone     (dr mode starts as deathrow)
+  // verify: an undone run whose "did a ban land anyway?" platform check has
+  // not completed yet (retried on the next load -- a timer dies with the page).
+  const _clusterAutoRecords = new Map();
+  let _clusterAutoLoaded = false;
+  let _clusterAutoTimer = null;       // debounced runner
+  let _clusterAutoFireTimer = null;   // end of the undo window
+  let _clusterAutoLastRun = null;     // this page visit only
+  let _clusterAutoPending = null;     // trigger deferred while the tab is hidden
+  let _clusterUndoBusy = false;
+
+  // The record store is shared storage and every change is written at once,
+  // so a forced reload is always safe and is how one tab follows another.
+  function _clusterAutoLoad(force){
+    if (_clusterAutoLoaded && !force) return;
+    _clusterAutoLoaded = true;
+    try {
+      const raw = lsGet(K.CLUSTER_AUTO, {}) || {};
+      _clusterAutoRecords.clear();
+      Object.keys(raw).forEach(h => {
+        const r = raw[h];
+        if (r && r.hash === h && Array.isArray(r.targets)) _clusterAutoRecords.set(h, r);
+      });
+    } catch(_){}
+  }
+  function _clusterAutoSave(){
+    try {
+      const out = {};
+      // newest first, capped: a display + retry trail, not a ledger
+      Array.from(_clusterAutoRecords.values())
+        .sort((a, b) => (b.at || 0) - (a.at || 0))
+        .slice(0, 200)
+        .forEach(r => { out[r.hash] = r; });
+      lsSet(K.CLUSTER_AUTO, out);
+    } catch(_){}
+  }
+
+  function _clusterJoinedTs(u){ const p = u.joinedAt ? Date.parse(u.joinedAt) : NaN; return isNaN(p) ? 0 : p; }
+  // Still actionable by hand: everything except banned and cleared.
+  function _clusterNeedsHandling(u){ return u.status !== 'banned' && u.status !== 'cleared'; }
+  function _clusterWaitingDr(){
+    return new Set(getDeathRow().filter(d => d.status === 'waiting').map(d => String(d.username).toLowerCase()));
+  }
+  // What the automatic ban may touch: never banned / queued / cleared, never
+  // already waiting on Death Row, and registered within the last 30 days.
+  // "reviewed" is only a triage bookmark ("clear it from my inbox"), NOT a
+  // verdict, so it does not protect. An unknown registration date is treated
+  // as old (not auto-banned).
+  function _clusterIsOpen(u, waitingDr){
+    if (u.status === 'banned' || u.status === 'deathrow' || u.status === 'cleared') return false;
+    return !waitingDr.has(u.username.toLowerCase());
+  }
+  function _clusterIsFresh(u){
+    const t = _clusterJoinedTs(u);
+    if (t > 0) return (Date.now() - t) <= CLUSTER_AUTOBAN_MAX_AGE_MS;
+    // GAW renders a brand-new account as "joined moments ago", which the age
+    // parser cannot read. That text means "just registered", not "unknown".
+    return _CLUSTER_JUST_JOINED_RE.test(String(u.joinText || ''));
+  }
+  function _clusterAutoTarget(u, waitingDr){ return _clusterIsOpen(u, waitingDr) && _clusterIsFresh(u); }
+  // Why an automatic ban must NOT touch this cluster ('' = go ahead).
+  function _clusterAutoHold(g){
+    if (g.members.length > CLUSTER_AUTOBAN_MAX) return 'too big to auto-ban (' + g.members.length + ' accounts) -- check it by hand';
+    if (g.members.some(u => !_CLUSTER_IP_HASH_RE.test(String(u.ipHash || '').trim()))) return 'address format not recognized -- check it by hand';
+    if (g.members.some(u => u.status === 'cleared')) return 'you cleared someone from this address';
+    const r = _clusterAutoRecords.get(g.hash);
+    if (r && r.state === 'undone') return 'you undid the auto-ban for this address';
+    return '';
+  }
+
+  function getClusterGroups(users){
+    const map = new Map();
+    users.forEach(u => {
+      const h = String(u.ipHash || '').trim();
+      if (!h || isPrivateIP(h)) return;
+      if (!map.has(h)) map.set(h, []);
+      map.get(h).push(u);
+    });
+    return Array.from(map.entries())
+      .filter(([, members]) => members.length >= CLUSTER_MIN)
+      .map(([hash, members]) => ({ hash, members }))
+      .sort((a, b) => {
+        const ha = b.members.filter(_clusterNeedsHandling).length - a.members.filter(_clusterNeedsHandling).length;
+        if (ha) return ha;
+        if (b.members.length !== a.members.length) return b.members.length - a.members.length;
+        return Math.max(...b.members.map(_clusterJoinedTs)) - Math.max(...a.members.map(_clusterJoinedTs));
+      });
+  }
+
+  // Debounced entry point. Called after every ingest (page load, autorefresh,
+  // infinite-scroll scrape) -- wherever new accounts can have arrived. A
+  // HIDDEN tab defers: nobody can press Undo in a tab they cannot see.
+  function scheduleClusterAutoBan(trigger){
+    if (!IS_USERS_PAGE) return;
+    if (document.hidden){
+      _clusterAutoPending = trigger;
+      // say so on screen at once: the next render would only come later
+      try { if (document.getElementById('gam-triage')) refreshTriageConsole(); } catch(_){}
+      return;
+    }
+    if (_clusterAutoTimer) clearTimeout(_clusterAutoTimer);
+    _clusterAutoTimer = setTimeout(() => { _clusterAutoTimer = null; runClusterAutoBan(trigger); }, 1500);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !_clusterAutoPending) return;
+    const t = _clusterAutoPending;
+    _clusterAutoPending = null;
+    scheduleClusterAutoBan(t);
+  });
+
+  function runClusterAutoBan(trigger){
+    if (!document.getElementById('gam-triage')) return;
+    if (document.hidden){
+      _clusterAutoPending = trigger;
+      try { refreshTriageConsole(); } catch(_){}
+      return;
+    }
+    // An Undo in flight owns the Death Row list for a few milliseconds. A
+    // pass that started inside that window used to re-queue the very accounts
+    // the Undo had just pulled back. Wait for it; the undo re-arms the pass.
+    if (_clusterUndoBusy){ _clusterAutoPending = trigger; return; }
+    try { _runClusterAutoBan(trigger || 'load'); }
+    catch (e){ console.error('[modtools] cluster auto-ban failed:', e); }
+  }
+
+  function _runClusterAutoBan(trigger){
+    // Another tab may have queued or undone an address since this page loaded.
+    _clusterAutoLoad(true);
+    // An undone run whose platform check was cut off by a page change.
+    const verify = Array.from(_clusterAutoRecords.values()).filter(r => r.state === 'undone' && r.verify);
+    if (verify.length) _clusterAutoVerify(verify);
+    if (!getSetting('autoBanClusters', true)) return;
+    const mode = getSetting('autoBanClustersMode', 'now') === 'dr' ? 'dr' : 'now';
+    const hours = Math.max(1, Number(getSetting('defaultDeathRowHours', 72)) || 72);
+    const now = Date.now();
+    const waitingDr = _clusterWaitingDr();
+    const run = { at: now, trigger: trigger || 'load', clusters: 0, accounts: 0, held: 0 };
+    const undoHashes = [];
+    getClusterGroups(buildTriageData()).forEach(g => {
+      const targets = g.members.filter(u => _clusterAutoTarget(u, waitingDr));
+      if (!targets.length) return;
+      const hold = _clusterAutoHold(g);
+      if (hold){ run.held++; return; }
+      const prevRec = _clusterAutoRecords.get(g.hash);
+      // Keep the earlier accounts of this address on the record, so a later
+      // Undo still knows about them.
+      const record = {
+        hash: g.hash, at: now, state: mode === 'dr' ? 'deathrow' : 'armed', mode, n: 0,
+        targets: (prevRec && Array.isArray(prevRec.targets)) ? prevRec.targets.slice() : []
+      };
+      targets.forEach(u => {
+        // fromUserAction is deliberately off: this is a machine action. ONE
+        // undo entry is recorded for the whole run below, instead of one per
+        // account flooding the 10-slot stack.
+        const delayMs = mode === 'dr' ? hours * 3600 * 1000 : CLUSTER_AUTOBAN_GRACE_MS;
+        if (!addToDeathRow(u.username, delayMs, getUsersBanReason())) return;   // queued elsewhere in between
+        rosterSetStatus(u.username, 'deathrow');
+        record.n++;
+        record.targets.push({ u: u.username, prev: u.status });
+      });
+      if (!record.n) return;
+      _clusterAutoRecords.set(g.hash, record);
+      undoHashes.push(g.hash);
+      run.clusters++;
+      run.accounts += record.n;
+      logAction({
+        type: 'cluster-autoban', cluster: g.hash, count: record.n, users: targets.map(t => t.username),
+        mode, delay: mode === 'dr' ? hours + ' hours' : '20s undo window', source: 'cluster-autoban', trigger: run.trigger
+      });
+    });
+    _clusterAutoLastRun = { at: now, trigger: run.trigger, clusters: run.clusters, accounts: run.accounts, held: run.held };
+    _armClusterAutoFire();
+    if (!run.clusters) return;
+    _clusterAutoSave();
+    try {
+      // The undo entry carries the accounts of THIS run, so it stays exact
+      // even if the address is auto-banned again later.
+      const justQueued = [];
+      _clusterAutoRecords.forEach(r => { if (undoHashes.indexOf(r.hash) !== -1) justQueued.push(...r.targets.slice(r.targets.length - r.n)); });
+      _recordUndoAction({
+        type: 'cluster-autoban',
+        target: run.accounts + ' cluster account' + (run.accounts === 1 ? '' : 's'),
+        payload: { hashes: undoHashes, targets: justQueued }
+      });
+    } catch(_){}
+    snack(mode === 'dr'
+      ? `\u{1F480} Auto-ban: ${run.accounts} cluster account${run.accounts===1?'':'s'} queued on Death Row (${hours}h)`
+      : `\u{1F480} Auto-ban: ${run.accounts} cluster account${run.accounts===1?'':'s'} banning in 20s -- Undo before then to keep them`, 'warn');
+    refreshTriageConsole();
+  }
+
+  // (Re)schedule the single reaper fire for the end of the earliest undo
+  // window. The 7s floor keeps a page that RELOADED mid-window from firing
+  // ahead of the ordinary boot reaper (5s); the same-tab in-flight dedup makes
+  // any overlap harmless either way.
+  function _armClusterAutoFire(){
+    const armed = Array.from(_clusterAutoRecords.values()).filter(r => r.state === 'armed');
+    if (_clusterAutoFireTimer){ clearTimeout(_clusterAutoFireTimer); _clusterAutoFireTimer = null; }
+    if (!armed.length) return;
+    const due = Math.min(...armed.map(r => r.at)) + CLUSTER_AUTOBAN_GRACE_MS + 1500;
+    _clusterAutoFireTimer = setTimeout(() => { _clusterAutoFireTimer = null; _fireClusterAutoBan(); }, Math.max(7000, due - Date.now()));
+  }
+  async function _fireClusterAutoBan(){
+    // An Undo in progress tells the running reaper to stop. Starting ANOTHER
+    // reaper now would reset that stop flag -- so wait for the undo, then
+    // see whether anything is still armed at all.
+    while (_clusterUndoBusy) await new Promise(r => setTimeout(r, 250));
+    _clusterAutoLoad(true);
+    if (!Array.from(_clusterAutoRecords.values()).some(r => r.state === 'armed')) return;
+    try { await processDeathRow(); }
+    catch (e){ console.error('[modtools] cluster auto-ban reaper failed:', e); }
+    _clusterAutoFinalize();
+    _armClusterAutoFire();
+  }
+  // Called at the end of EVERY reaper run (boot, timer, flush) so records
+  // follow the bans wherever they were actually executed.
+  function _clusterAutoFinalize(){
+    try {
+      _clusterAutoLoad(true);
+      const now = Date.now();
+      const roster = getRoster();
+      let touched = false;
+      Array.from(_clusterAutoRecords.values()).forEach(r => {
+        if (r.state !== 'armed' && r.state !== 'failed') return;
+        if (r.state === 'armed' && (now - r.at) < CLUSTER_AUTOBAN_GRACE_MS) return;
+        const targets = r.targets || [];
+        const banned = targets.filter(t => { const e = roster[String(t.u).toLowerCase()]; return !!e && e.status === 'banned'; }).length;
+        const state = targets.length && banned === targets.length ? 'executed' : 'failed';
+        if (r.state === state && r.banned === banned) return;
+        r.state = state;
+        r.banned = banned;
+        r.finishedAt = now;
+        touched = true;
+      });
+      if (touched){
+        _clusterAutoSave();
+        if (IS_USERS_PAGE && typeof refreshTriageConsole === 'function') refreshTriageConsole();
+      }
+      const pending = Array.from(_clusterAutoRecords.values()).filter(r => r.state === 'undone' && r.verify);
+      if (pending.length) _clusterAutoVerify(pending);
+    } catch(_){}
+  }
+
+  // Pulls an automatic cluster ban back. Waiting accounts are removed from
+  // Death Row; ones already banned are UNBANNED for real. The address is then
+  // marked undone, so no later load auto-bans it again -- an undo has to stick.
+  //
+  // It has to win against a reaper that is ALREADY running (the boot reaper on
+  // a freshly loaded page, a flush, the cluster's own timer). Three things
+  // make that true (independent review, 2026-12-01, P0):
+  //   1. the stop flag is raised first, so a reaper in THIS tab halts between
+  //      inmates (every reaper honours it; processDeathRow re-arms it on start,
+  //      which is why _fireClusterAutoBan waits while an undo is busy);
+  //   2. each account's cross-tab ban lock is claimed BEFORE anything is
+  //      touched -- a ban on the wire in any tab holds that lock, so the claim
+  //      waits for it to finish and the entry is then 'executed' -> unbanned;
+  //   3. every reaper re-reads Death Row under its lock before banning.
+  async function _clusterAutoUndo(hashes, via, explicitTargets){
+    if (_clusterUndoBusy) return { pulled: 0, unbanned: 0, stuck: [], busy: true };
+    _clusterUndoBusy = true;
+    try { return await _clusterAutoUndoInner(hashes, via, explicitTargets); }
+    finally {
+      _clusterUndoBusy = false;
+      // a pass that asked to run while the undo was in flight
+      if (_clusterAutoPending){
+        const t = _clusterAutoPending;
+        _clusterAutoPending = null;
+        scheduleClusterAutoBan(t);
+      }
+    }
+  }
+  async function _clusterAutoUndoInner(hashes, via, explicitTargets){
+    // The record may have been written by another tab, or before this page
+    // loaded (Ctrl+Z works from any page).
+    _clusterAutoLoad(true);
+    const recs = Array.from(_clusterAutoRecords.values()).filter(r => hashes.indexOf(r.hash) !== -1 && r.state !== 'undone');
+    const out = { pulled: 0, unbanned: 0, stuck: [] };
+    const seen = new Set();
+    const plan = [];
+    // From the undo stack the accounts come from the entry itself; from the
+    // alert / node buttons they come from the record.
+    (explicitTargets && explicitTargets.length ? [{ targets: explicitTargets }] : recs).forEach(r => {
+      (r.targets || []).forEach(t => {
+        const name = t && t.u;
+        if (!name || seen.has(name.toLowerCase())) return;
+        seen.add(name.toLowerCase());
+        plan.push({ u: name, prev: (t && t.prev) || 'new' });
+      });
+    });
+    if (!plan.length) return out;
+    // The address is marked undone FIRST, before anything is touched, and
+    // that is written at once: any pass that looks from now on holds it.
+    // (Marking it last left a window in which a pass re-queued accounts the
+    // undo had pulled back a moment earlier -- seen once in a 100-check run.)
+    const markUndone = (verify) => {
+      recs.forEach(r0 => {
+        const r = _clusterAutoRecords.get(r0.hash) || r0;
+        r.state = 'undone';
+        r.undoneAt = Date.now();
+        r.verify = verify;
+      });
+      _clusterAutoSave();
+    };
+    markUndone(true);
+    _armClusterAutoFire();
+    globalThis._drCancelRequested = true;
+    const lateRisk = [];   // pulled back while a ban might still be on the wire elsewhere
+    for (const t of plan){
+      const name = t.u;
+      const findEntry = () => getDeathRow().find(d => String(d.username).toLowerCase() === name.toLowerCase());
+      let haveLock = await acquireDrLock(name);
+      // Leave the wait only on a successful claim or the cap: the reaper marks
+      // the entry executed, THEN verifies, THEN releases, and an unban started
+      // without the lock would overlap that verify.
+      const until = Date.now() + 25 * 1000;
+      while (!haveLock && Date.now() < until){
+        await new Promise(res => setTimeout(res, 250));
+        haveLock = await acquireDrLock(name);
+      }
+      try {
+        const entry = findEntry();
+        if (entry && entry.status === 'executed'){
+          let ok = false;
+          try { const res = await apiUnban(name); ok = !!(res && res.ok); } catch(_){}
+          if (!ok){ out.stuck.push(name); continue; }
+          removeFromDeathRow(name);
+          out.unbanned++;
+        } else if (entry){
+          removeFromDeathRow(name);
+          out.pulled++;
+          lateRisk.push(name);
+        } else {
+          continue;   // already off Death Row (removed by hand, or banned another way)
+        }
+        try { rosterSetStatus(name, t.prev); } catch(_){}
+      } finally {
+        // releaseDrLock is not ownership-checked: only ever release a claim we won.
+        if (haveLock){ try { await releaseDrLock(name); } catch(_){} }
+      }
+    }
+    // The store may have been re-read from storage during the awaits above
+    // (a render does that), so finish on the record that is in the Map NOW.
+    // The platform check stays owed while an account was pulled back.
+    markUndone(lateRisk.length > 0);
+    _armClusterAutoFire();
+    try { logAction({ type: 'undo-cluster-autoban', source: via || 'undo-button', clusters: recs.map(r => r.hash), users: plan.map(t => t.u), pulled: out.pulled, unbanned: out.unbanned, stuck: out.stuck }); } catch(_){}
+    const bits = [];
+    if (out.pulled) bits.push(out.pulled + ' pulled back from Death Row');
+    if (out.unbanned) bits.push(out.unbanned + ' unbanned');
+    if (out.stuck.length) bits.push(out.stuck.length + ' could NOT be unbanned (' + out.stuck.slice(0, 5).join(', ') + ') -- use Mod Console \u2192 Unban');
+    snack(out.stuck.length
+      ? `\u{26A0}\u{FE0F} Auto-ban undo: ${bits.join(', ')}`
+      : `\u21A9 Auto-ban undone: ${bits.join(', ') || 'nothing left to undo'} -- this address will not be auto-banned again`,
+      out.stuck.length ? 'error' : 'success', out.stuck.length ? { sticky: true } : undefined);
+    if (IS_USERS_PAGE && typeof refreshTriageConsole === 'function') refreshTriageConsole();
+    if (lateRisk.length) setTimeout(() => _clusterAutoVerify(recs), 5000);
+    return out;
+  }
+  // Last line of defence for the undo, on the platform itself (the roster
+  // only knows about bans whose POST came back): where the lock could not be
+  // claimed, or in a tab whose reaper was mid-ban, a ban can land a moment
+  // after the account was pulled off Death Row. Anything still on the /ban
+  // page is unbanned and reported by name. One page read covers every account.
+  // Runs 5s after an undo and again on the next load if the page went away.
+  async function _clusterAutoVerify(recs){
+    try {
+      let html = '';
+      try { html = await modGet('/ban'); } catch(_){}
+      if (!html) return;   // could not read the platform: leave the flag, retry on the next load
+      const low = String(html).toLowerCase();
+      let dirty = false;
+      for (const r0 of recs){
+        // the record may have been reloaded from storage during the await
+        const r = _clusterAutoRecords.get(r0.hash) || r0;
+        for (const t of (r.targets || [])){
+          const name = String(t.u || '');
+          if (!name || !low.includes('<b>' + name.toLowerCase() + '</b>')) continue;
+          let ok = false;
+          try { const res = await apiUnban(name); ok = !!(res && res.ok); } catch(_){}
+          if (ok) try { rosterSetStatus(name, t.prev || 'new'); } catch(_){}
+          dirty = true;
+          try {
+            snack(ok
+              ? `\u26A0}\u{FE0F} Auto-ban undo: the ban on ${name} was already on its way -- UNBANNED`
+              : `\u26A0}\u{FE0F} Auto-ban undo: the ban on ${name} was already on its way and could NOT be undone -- use Mod Console \u2192 Unban`, ok ? 'warn' : 'error', { sticky: true });
+          } catch(_){}
+        }
+        r.verify = false;
+      }
+      _clusterAutoSave();
+      if (dirty && IS_USERS_PAGE && typeof refreshTriageConsole === 'function') refreshTriageConsole();
+    } catch(_){}
+  }
+
+  function _tickClusterAutoCountdowns(){
+    const now = Date.now();
+    document.querySelectorAll('.gam-t-autoban-countdown').forEach(el => {
+      const at = Number(el.dataset.at);
+      if (!at) return;
+      const left = at + CLUSTER_AUTOBAN_GRACE_MS - now;
+      if (left <= 0 && el.closest('.gam-t-cn-badge')){
+        // window over, the reaper is about to run: say that, not "0s"
+        el.closest('.gam-t-cn-badge').textContent = '\u{1F480} banning now\u2026';
+        return;
+      }
+      el.textContent = Math.max(0, Math.ceil(left / 1000)) + 's';
+    });
+  }
+
+  // One line per state of the automatic ban, shown on the cluster's node.
+  function _clusterAutoBadge(g, waitingDr, roster){
+    const r = _clusterAutoRecords.get(g.hash);
+    if (!r){
+      const open = g.members.filter(u => _clusterIsOpen(u, waitingDr));
+      if (!open.length) return null;
+      // nothing would be banned automatically at all -> nothing to announce
+      if (!getSetting('autoBanClusters', true)) return null;
+      // a real reason to hold outranks "it is old"
+      const hold = _clusterAutoHold(g);
+      if (hold) return { cls: 'gam-t-cn-held', text: 'HELD: ' + hold };
+      if (!open.some(_clusterIsFresh)){
+        const days = Math.round(CLUSTER_AUTOBAN_MAX_AGE_MS / 86400000);
+        return { cls: 'gam-t-cn-stale', text: open.every(u => !_clusterJoinedTs(u)) ? 'registration date unknown -- left for you' : 'registered over ' + days + ' days ago -- left for you' };
+      }
+      return { cls: 'gam-t-cn-pending', text: 'auto-ban pending' };
+    }
+    const targets = r.targets || [];
+    const banned = targets.filter(t => { const e = roster[String(t.u).toLowerCase()]; return !!e && e.status === 'banned'; }).length;
+    if (r.state === 'undone') return { cls: 'gam-t-cn-undone', text: '\u21A9 auto-ban undone -- left for you' };
+    if (r.state === 'armed'){
+      if (r.at + CLUSTER_AUTOBAN_GRACE_MS - Date.now() > 0) return { cls: 'gam-t-cn-armed', text: '\u{1F480} banning in', countdownAt: r.at, undo: true };
+      return { cls: 'gam-t-cn-armed', text: '\u{1F480} banning now\u2026' };
+    }
+    if (targets.length && banned === targets.length){
+      let when = '';
+      try { when = new Date(r.finishedAt || r.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch(_){}
+      return { cls: 'gam-t-cn-done', text: '\u{1F480} auto-banned ' + when + ' \u2713' + banned };
+    }
+    if (r.state === 'deathrow') return { cls: 'gam-t-cn-dr', text: '\u{1F480} on Death Row' };
+    const left = targets.length - banned;
+    const queued = targets.filter(t => waitingDr.has(String(t.u).toLowerCase())).length;
+    return { cls: 'gam-t-cn-failed', text: '\u26A0 ' + left + (queued ? ' not banned yet -- retries on the next page load' : ' not banned -- handle by hand') };
+  }
+
+  // Alert-region lines: the live Undo while a ban is inside its window, and
+  // anything that was held back for a human.
+  function renderClusterAutoAlerts(aEl, users){
+    _clusterAutoLoad(true);
+    const now = Date.now();
+    const armed = Array.from(_clusterAutoRecords.values()).filter(r => r.state === 'armed');
+    const inWindow = armed.filter(r => (now - r.at) < CLUSTER_AUTOBAN_GRACE_MS);
+    const firing = armed.filter(r => (now - r.at) >= CLUSTER_AUTOBAN_GRACE_MS);
+    const total = (list) => list.reduce((a, r) => a + (r.n || 0), 0);
+    const held = [];
+    if (getSetting('autoBanClusters', true)){
+      const waitingDr = _clusterWaitingDr();
+      getClusterGroups(users)
+        .map(g => ({ g, n: g.members.filter(u => _clusterAutoTarget(u, waitingDr)).length }))
+        .filter(x => x.n > 0)
+        // an address the mod already kept is not news -- its node badge says so
+        .filter(x => { const r = _clusterAutoRecords.get(x.g.hash); return !(r && r.state === 'undone'); })
+        .forEach(x => { const reason = _clusterAutoHold(x.g); if (reason) held.push({ n: x.n, reason }); });
+    }
+    // Everything is composed first and the region is written ONCE. A second
+    // innerHTML write re-parses it and silently kills every listener bound
+    // before it -- which is how the Undo button used to go dead whenever a
+    // "held" line was shown next to it.
+    let html = '';
+    if (inWindow.length){
+      const n = total(inWindow);
+      const at = Math.min(...inWindow.map(r => r.at));
+      html += `<div class="gam-t-alert gam-t-alert-red gam-t-alert-autoban">\u{1F480} <b>Auto-ban:</b> ${n} cluster account${n===1?'':'s'} (${inWindow.length} cluster${inWindow.length===1?'':'s'}) \u2014 banning in <b class="gam-t-autoban-countdown" data-at="${at}">${Math.max(0, Math.ceil((at + CLUSTER_AUTOBAN_GRACE_MS - now) / 1000))}s</b><button type="button" class="gam-t-autoban-undo" data-autoban-undo="1">\u21A9 Undo \u2014 keep them</button></div>`;
+    }
+    if (firing.length){
+      const n = total(firing);
+      html += `<div class="gam-t-alert gam-t-alert-red">\u{1F480} <b>Auto-ban:</b> banning ${n} cluster account${n===1?'':'s'} now \u2014 Ctrl+Z afterwards pulls it back</div>`;
+    }
+    if (held.length){
+      const n = held.reduce((a, h) => a + h.n, 0);
+      html += `<div class="gam-t-alert gam-t-alert-warn">\u{26A0}\u{FE0F} <b>${held.length} cluster${held.length===1?'':'s'} held for you</b> \u2014 ${n} account${n===1?'':'s'} not auto-banned (${escapeHtml(held[0].reason)}${held.length > 1 ? '; +' + (held.length - 1) + ' more' : ''}). Handle them in the IP Clusters tree below.</div>`;
+    }
+    if (!html) return;
+    aEl.insertAdjacentHTML('beforeend', html);
+    const btn = aEl.querySelector('[data-autoban-undo]');
+    if (btn) btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = '\u21A9 Pulling back\u2026';
+      await _clusterAutoUndo(inWindow.map(r => r.hash), 'alert-button', null);
+    });
+  }
+
+  // v10.50.6: every "cluster" account in ONE collapsible tree. Each address is
+  // a node with a select-the-cluster checkbox over the accounts that can
+  // still be actioned; the header carries Select all, the two batch actions
+  // and the auto-ban switch.
+  // v10.50.8: A CLUSTER IS ONE UNIT (Commander, 2026-12-06: "when I select
+  // the TOP selection box, they should all be selected ... I don't need this
+  // much granular detail. Just let me delete the incoming cluster to death
+  // row"). A node is ONE row: its box means the whole cluster and can never
+  // be split, and it carries its own Death Row button. The per-account rows
+  // that used to sit under it -- each with its own box -- and the fold are
+  // gone; a raid of any size reads the same as three accounts. The accounts
+  // keep their ordinary rows in the list below (tagged CLUSTER), and the
+  // node's hover text names them.
+  function buildClusterTree(users, filtered){
+    _clusterAutoLoad(true);
+    const groups = getClusterGroups(users);
+    if (!groups.length) return null;
+    const inView = new Set(filtered.map(u => u.username));
+    const nodes = groups
+      .map(g => ({ g, shown: g.members.filter(u => inView.has(u.username)), toHandle: g.members.filter(_clusterNeedsHandling) }))
+      .filter(x => x.shown.length > 0);
+    if (!nodes.length) return null;
+    const autoOn = !!getSetting('autoBanClusters', true);
+    const mode = getSetting('autoBanClustersMode', 'now') === 'dr' ? 'dr' : 'now';
+    const hours = Math.max(1, Number(getSetting('defaultDeathRowHours', 72)) || 72);
+    const waitingDr = _clusterWaitingDr();
+    const roster = getRoster();
+
+    const allAccounts = groups.reduce((a, g) => a + g.members.length, 0);
+    const allToHandle = groups.reduce((a, g) => a + g.members.filter(_clusterNeedsHandling).length, 0);
+    const outside = groups.length - nodes.length;
+    const sec = buildCollapsibleSection('clusters',
+      `<span class="gam-t-section-dot" style="background:${C.WARN}"></span> \u{1F5A5}\u{FE0F} IP Clusters (${groups.length} cluster${groups.length===1?'':'s'} \u00B7 ${allAccounts} account${allAccounts===1?'':'s'} \u00B7 ${allToHandle} to handle) <span class="gam-t-section-why">3+ accounts registered from the same address${outside ? ' \u00B7 ' + outside + ' outside this view' : ''}</span>`);
+    sec.wrap.classList.add('gam-t-ctree');   // the tree's own styles hang off the wrapper
+
+    const tools = document.createElement('span');
+    tools.className = 'gam-t-ctree-tools';
+
+    const allNames = groups.reduce((a, g) => a.concat(g.members.filter(_clusterNeedsHandling).map(u => u.username)), []);
+    const picked = allNames.filter(n => triageSelected.has(n)).length;
+    const allOn = allNames.length > 0 && picked === allNames.length;
+    const selAll = document.createElement('label');
+    selAll.className = 'gam-t-ctree-selall';
+    selAll.title = allNames.length ? 'Select every cluster account that can still be actioned (' + allNames.length + ')' : 'Nothing to select';
+    selAll.innerHTML = `<div class="gam-t-check${allOn ? ' gam-t-check-on' : picked ? ' gam-t-check-mix' : ''}" role="checkbox" aria-checked="${allOn ? 'true' : picked ? 'mixed' : 'false'}" tabindex="0" aria-label="Select all clusters"></div>Select all`;
+    const _selAllToggle = () => { _triageToggleNames(allNames, !allOn); refreshTriageConsole(); };
+    selAll.addEventListener('click', e => { e.stopPropagation(); _selAllToggle(); });
+    selAll.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); e.stopPropagation(); _selAllToggle(); } });
+    tools.appendChild(selAll);
+
+    [['gam-t-batch-dr', '\u{1F480} Death Row (72h)', 'Add everything selected to Death Row', _triageBatchDR],
+     ['gam-t-batch-ban', '\u{2620} Ban all now', 'Ban everything selected now (asks first)', _triageBatchBan]].forEach(([cls, label, title, fn]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'gam-t-batch-btn ' + cls;
+      b.innerHTML = label;
+      b.title = title;
+      b.disabled = triageSelected.size === 0;
+      b.addEventListener('click', e => { e.stopPropagation(); fn(); });
+      tools.appendChild(b);
+    });
+
+    // The switch and its timing are two separate controls: a <select> must
+    // not sit inside the checkbox's <label>.
+    const auto = document.createElement('label');
+    auto.className = 'gam-t-ctree-auto';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.checked = autoOn;
+    chk.title = 'When ON, every cluster account that is not banned or queued yet is banned automatically when the page loads (and as new accounts arrive). Held clusters are never auto-banned.';
+    chk.addEventListener('change', () => {
+      setSetting('autoBanClusters', chk.checked);
+      snack(chk.checked ? 'Auto-ban clusters on load: ON' : 'Auto-ban clusters on load: OFF', 'info');
+      refreshTriageConsole();
+    });
+    auto.appendChild(chk);
+    auto.appendChild(document.createTextNode(' Auto-ban on load'));
+    tools.appendChild(auto);
+    const modeSel = document.createElement('select');
+    modeSel.className = 'gam-t-ctree-mode';
+    modeSel.setAttribute('aria-label', 'Auto-ban timing');
+    modeSel.title = 'Immediately = 20-second undo window, then banned for real. Death Row = queued like a hand-placed Death Row click.';
+    [['now', 'Immediately (20s undo)'], ['dr', 'Death Row (' + hours + 'h)']].forEach(([v, l]) => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = l;
+      modeSel.appendChild(o);
+    });
+    modeSel.value = mode;
+    modeSel.addEventListener('change', () => {
+      setSetting('autoBanClustersMode', modeSel.value);
+      snack(modeSel.value === 'dr' ? 'Auto-ban: clusters go to Death Row first (' + hours + 'h)' : 'Auto-ban: clusters are banned immediately (20s undo window)', 'info');
+      refreshTriageConsole();
+    });
+    tools.appendChild(modeSel);
+    const status = document.createElement('div');
+    status.className = 'gam-t-ctree-status';
+    const lr = _clusterAutoLastRun;
+    status.textContent = !autoOn
+      ? 'Auto-ban OFF \u2014 clusters wait for you'
+      : _clusterAutoPending
+        ? 'Auto-ban ON \u2014 runs when this tab is in front'
+        : lr
+          ? `Auto-ban ON \u00B7 last run ${new Date(lr.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} \u00B7 ${lr.accounts} queued \u00B7 ${lr.held} held`
+          : 'Auto-ban ON \u00B7 first run starts as the page settles';
+    sec.head.appendChild(tools);
+    // Under the header row, NOT inside it. As a flex item of the controls row
+    // this line's long form stretched the row past the list column and under
+    // the Quick Stats panel (seen on a background tab after a refresh).
+    sec.head.after(status);
+
+    nodes.forEach(({ g, toHandle }) => {
+      const node = document.createElement('div');
+      node.className = 'gam-t-cnode';
+      node.dataset.clusterNode = g.hash;
+      // An account queued a moment ago BY HAND is still shown as new for its
+      // 20s undo grace, but it is on Death Row: count it there, so the row
+      // tells the truth the instant its button is used.
+      const onDr = toHandle.filter(u => u.status === 'deathrow' || u.drEntry).length;
+      const open = toHandle.length - onDr;
+      const banned = g.members.filter(u => u.status === 'banned').length;
+      const cleared = g.members.length - toHandle.length - banned;
+      const parts = [g.members.length + ' account' + (g.members.length === 1 ? '' : 's')];
+      if (open) parts.push(open + ' to handle');
+      if (onDr) parts.push(onDr + ' on Death Row');
+      if (banned) parts.push(banned + ' banned');
+      if (cleared) parts.push(cleared + ' cleared');
+
+      // v10.50.8: the box is the cluster. It turns on and off as a whole, over
+      // every account that can still be actioned -- whatever the filter, and
+      // in a raid of any size. There is no per-account box to differ from it.
+      const names = toHandle.map(u => u.username);
+      // Read when clicked, not when drawn: an account banned a moment ago
+      // (a batch is still finishing) is neither selected nor queued.
+      const liveNames = () => {
+        const rosterNow = getRoster();
+        return names.filter(n => { const r = rosterNow[n.toLowerCase()]; return !(r && (r.status === 'banned' || r.status === 'cleared')); });
+      };
+      const selN = names.filter(n => triageSelected.has(n)).length;
+      const all = names.length > 0 && selN === names.length;
+      const badge = _clusterAutoBadge(g, waitingDr, roster);
+      // The accounts are not drawn in the node any more; this names them.
+      const listed = g.members.slice(0, 60).map(u => u.username);
+      const memberLines = [];
+      for (let i = 0; i < listed.length; i += 4) memberLines.push(listed.slice(i, i + 4).join(', '));
+      const head = document.createElement('div');
+      head.className = 'gam-t-cnode-head';
+      head.title = 'IP hash ' + g.hash + ' \u2014 accounts registered from the same address'
+        + (g.members.length > listed.length ? ' (first ' + listed.length + ' of ' + g.members.length + ' listed)' : '') + '\n\n' + memberLines.join('\n');
+      head.innerHTML = `
+        <div class="gam-t-check${all ? ' gam-t-check-on' : selN ? ' gam-t-check-mix' : ''}" data-cnode-check role="checkbox" aria-checked="${all ? 'true' : selN ? 'mixed' : 'false'}" tabindex="0" aria-label="Select this cluster"></div>
+        <span class="gam-t-cnode-ip">${escapeHtml(g.hash.slice(0, 10))}\u2026</span> <span class="gam-t-cnode-sum">${escapeHtml(parts.join(' \u00B7 '))}</span>
+        ${badge ? `<span class="gam-t-cn-badge ${badge.cls}">${escapeHtml(badge.text)}${badge.countdownAt ? ` <b class="gam-t-autoban-countdown" data-at="${badge.countdownAt}">${Math.max(0, Math.ceil((badge.countdownAt + CLUSTER_AUTOBAN_GRACE_MS - Date.now()) / 1000))}s</b>` : ''}</span>${badge.undo ? `<button type="button" class="gam-t-cn-undo" data-undo-cluster="${escapeHtml(g.hash)}">\u21A9 Undo</button>` : ''}` : ''}
+        ${open ? `<button type="button" class="gam-t-cn-dr" data-dr-cluster="${escapeHtml(g.hash)}" title="Queue this whole cluster for Death Row (72h)">\u{1F480} Death Row</button>` : ''}
+      `;
+      const _toggle = () => { _triageToggleNames(liveNames(), !all); refreshTriageConsole(); };
+      const nodeCheck = head.querySelector('[data-cnode-check]');
+      nodeCheck.addEventListener('click', e => { e.stopPropagation(); _toggle(); });
+      nodeCheck.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); e.stopPropagation(); _toggle(); } });
+      const undoBtn = head.querySelector('[data-undo-cluster]');
+      if (undoBtn) undoBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        undoBtn.disabled = true;
+        undoBtn.textContent = '\u21A9 Pulling back\u2026';
+        await _clusterAutoUndo([g.hash], 'node-button', null);
+      });
+      // v10.50.8: the whole cluster to Death Row in one click -- the same
+      // path as the header's "Death Row (72h)": 72h soft-stop, no confirm,
+      // and an account already on Death Row is left as it is. The button is
+      // drawn only while some account of the cluster is not on Death Row yet,
+      // so the row itself confirms the click: the button is gone.
+      const drBtn = head.querySelector('[data-dr-cluster]');
+      if (drBtn) drBtn.addEventListener('click', e => { e.stopPropagation(); batchDeathRow(liveNames()); });
+      node.appendChild(head);
+      sec.body.appendChild(node);
+    });
+    return sec.wrap;
+  }
+
+  // Another tab changed the selection or the cluster records: follow it, so
+  // a second /users tab can neither overwrite the selection nor re-ban an
+  // address that was just undone elsewhere.
+  if (!window.__gamClusterStorageHook){
+    window.__gamClusterStorageHook = true;
+    window.addEventListener('storage', ev => {
+      try {
+        if (ev.key === K.TRIAGE_SEL){
+          const parsed = JSON.parse(ev.newValue || '[]');
+          triageSelected = new Set(Array.isArray(parsed) ? parsed.filter(n => typeof n === 'string' && n) : []);
+          refreshTriageConsole();
+        } else if (ev.key === K.CLUSTER_AUTO){
+          _clusterAutoLoad(true);
+          _armClusterAutoFire();
+          refreshTriageConsole();
+        }
+      } catch(_){}
+    });
+  }
+
+  // v10.50.6: a section holding selected rows opens itself and says so, so a
+  // selected account can never sit hidden behind a collapsed header.
+  function _triageRevealSelected(sec, items){
+    try {
+      const n = (items || []).filter(u => triageSelected.has(u.username)).length;
+      if (!n) return;
+      sec.wrap.classList.remove('gam-t-section-collapsed');
+      const tag = document.createElement('span');
+      tag.className = 'gam-t-section-why gam-t-section-selcount';
+      tag.style.color = C.CYAN;
+      tag.textContent = '\u00B7 ' + n + ' selected';
+      sec.head.appendChild(tag);
+    } catch(_){}
+  }
+
   // v8.6.8: silent auto-fetch of /users page so new registrations append
   // without requiring the lead to refresh. Uses the same scrapeCurrentPage
   // logic but against a fetched copy of the page HTML, then re-renders the
@@ -17029,7 +17828,7 @@ Analyze this comment against the community rules. Then write a brief, profession
       renderTriageStats(container, users);
       renderTriageAlerts(container, users);
       renderTriageToolbar(container, users);
-      renderTriageBatchBar(container);
+      renderTriageBatchBar(container, users);
       renderTriageList(container, users);
       // v10.44.0 WS-8: restore (or advance) keyboard focus captured above.
       // Rows are tabindex=0 (v10.37.2), so focusing the row itself keeps the
@@ -17088,6 +17887,7 @@ Analyze this comment against the community rules. Then write a brief, profession
           if (added > 0) {
             console.log('[modtools] /users +' + added + ' new registrations');
             try { refreshTriageConsole(); } catch(e){}
+            try { scheduleClusterAutoBan('autorefresh'); } catch(e){}
           }
         } catch(e){}
         _updateLiveIndicator('idle');
@@ -17481,7 +18281,7 @@ Analyze this comment against the community rules. Then write a brief, profession
     const clusters=getUnresolvedIPClusters(users);
     const raidClusters=Object.entries(clusters).filter(([,names])=>names.length>=3);
     raidClusters.forEach(([prefix,names])=>{
-      aEl.innerHTML+=`<div class="gam-t-alert gam-t-alert-warn">\u{26A0}\u{FE0F} <b>Burst detected:</b> ${names.length} users from IP range ${escapeHtml(prefix)}.x.x &mdash; <a href="#" class="gam-t-alert-link" data-cluster="${escapeHtml(prefix)}">Filter this cluster</a> &middot; <a href="#" class="gam-t-alert-link gam-t-alert-selectall" data-cluster-select="${escapeHtml(prefix)}">☑ Select all ${names.length}</a> &middot; <a href="#" class="gam-t-alert-link gam-t-alert-bulkdr" data-cluster-dr="${escapeHtml(prefix)}">\u{1F480} Death Row all ${names.length}</a></div>`;
+      aEl.innerHTML+=`<div class="gam-t-alert gam-t-alert-warn">\u{26A0}\u{FE0F} <b>Burst detected:</b> ${names.length} accounts registered from one address (${escapeHtml(prefix.slice(0, 10))}\u2026) &mdash; <a href="#" class="gam-t-alert-link" data-cluster="${escapeHtml(prefix)}">Filter this cluster</a> &middot; <a href="#" class="gam-t-alert-link gam-t-alert-selectall" data-cluster-select="${escapeHtml(prefix)}">☑ Select all ${names.length}</a> &middot; <a href="#" class="gam-t-alert-link gam-t-alert-bulkdr" data-cluster-dr="${escapeHtml(prefix)}">\u{1F480} Death Row all ${names.length}</a></div>`;
     });
     // v10.36.16 WS-6: announce burst DELTAS keyed by cluster prefix, not the
     // full alerts container (which rebuilds via innerHTML on every render --
@@ -17495,13 +18295,13 @@ Analyze this comment against the community rules. Then write a brief, profession
         seenPrefixes.add(prefix);
         if (_lastAnnouncedClusters[prefix] !== names.length){
           _lastAnnouncedClusters[prefix] = names.length;
-          __announce('polite', `Burst detected: ${names.length} users from IP range ${prefix}.x.x`);
+          __announce('polite', `Burst detected: ${names.length} accounts registered from one address`);
         }
       });
       Object.keys(_lastAnnouncedClusters).forEach(prefix=>{
         if (!seenPrefixes.has(prefix)){
           delete _lastAnnouncedClusters[prefix];
-          __announce('polite', `Burst cluster ${prefix}.x.x resolved`);
+          __announce('polite', `Cluster ${prefix.slice(0, 10)}\u2026 resolved`);
         }
       });
     } catch(_){}
@@ -17513,6 +18313,8 @@ Analyze this comment against the community rules. Then write a brief, profession
         <button class="gam-t-flush-btn" data-flush="dr">\u{1F525} Flush Death Row now</button>
       </div>`;
     }
+    // v10.50.6: automatic cluster bans -- the live Undo line, and anything held.
+    try { renderClusterAutoAlerts(aEl, users); } catch(_){}
     // v10.43.0 WS-9: calm all-clear state. An empty alerts region is
     // indistinguishable from a broken one -- when nothing above rendered,
     // say so explicitly instead of leaving a blank void.
@@ -17526,7 +18328,7 @@ Analyze this comment against the community rules. Then write a brief, profession
         // data-cluster-select (not data-cluster) -- let its own handler take it.
         if(!a.dataset.cluster) return;
         triageFilter='cluster-'+a.dataset.cluster;
-        triageSelected.clear();
+        // v10.50.6: the selection stays. It used to be wiped here.
         refreshTriageConsole();
       });
     });
@@ -17543,8 +18345,9 @@ Analyze this comment against the community rules. Then write a brief, profession
         const names=(getUnresolvedIPClusters(users)||{})[prefix]||[];
         let added=0;
         names.forEach(n=>{ if(n && !triageSelected.has(n)){ triageSelected.add(n); added++; } });
+        _triageSelSave();
         triageFilter='cluster-'+prefix;
-        try { snack('☑ Selected ' + names.length + ' from ' + prefix + '.x.x — choose a batch action below', 'success'); } catch(_){}
+        try { snack('☑ Selected ' + names.length + ' from address ' + prefix.slice(0, 10) + '\u2026 — choose a batch action below', 'success'); } catch(_){}
         refreshTriageConsole();
       });
     });
@@ -17645,14 +18448,14 @@ Analyze this comment against the community rules. Then write a brief, profession
       const btn=document.createElement('button');
       btn.className='gam-t-filter'+(triageFilter===f.id?' gam-t-filter-active':'');
       btn.innerHTML=`${f.label} <span class="gam-t-filter-count">${f.count}</span>`;
-      btn.addEventListener('click', ()=>{ triageFilter=f.id; triageSelected.clear(); refreshTriageConsole(); });
+      btn.addEventListener('click', ()=>{ triageFilter=f.id; refreshTriageConsole(); });   // v10.50.6: selection kept
       tbEl.appendChild(btn);
     });
     if(triageFilter.startsWith('cluster-')){
       const badge=document.createElement('span');
       badge.className='gam-t-cluster-badge';
-      badge.innerHTML=`Cluster: ${triageFilter.split('-')[1]}.x.x <span class="gam-t-cluster-clear">\u2716</span>`;
-      badge.querySelector('.gam-t-cluster-clear').addEventListener('click', ()=>{ triageFilter='all'; triageSelected.clear(); refreshTriageConsole(); });
+      badge.innerHTML=`Cluster: ${escapeHtml(triageFilter.split('-')[1].slice(0, 10))}\u2026 <span class="gam-t-cluster-clear">\u2716</span>`;
+      badge.querySelector('.gam-t-cluster-clear').addEventListener('click', ()=>{ triageFilter='all'; refreshTriageConsole(); });
       tbEl.appendChild(badge);
     }
     // v10.36.12 WS-3: master on/off for the automatic (background) Auto-DR
@@ -17749,29 +18552,84 @@ Analyze this comment against the community rules. Then write a brief, profession
     tbEl.appendChild(aiBtn);
   }
 
-  function renderTriageBatchBar(container){
+  // v10.50.6: select / deselect a whole list in one persisted step.
+  function _triageToggleNames(names, on){
+    let changed = false;
+    (names || []).forEach(n => {
+      if (!n) return;
+      if (on){ if (!triageSelected.has(n)){ triageSelected.add(n); changed = true; } }
+      else if (triageSelected.has(n)){ triageSelected.delete(n); changed = true; }
+    });
+    if (changed) _triageSelSave();
+  }
+
+  // v10.50.6: the two batch actions, shared by the batch bar and the cluster tree.
+  async function _triageBatchBan(){
+    if (!triageSelected.size) return;
+    // v10.39.0 WS-A: styled confirm (Brave suppression => dead button).
+    if(!(await gamConfirm(`Ban ${triageSelected.size} user(s) NOW? This is irreversible.`, { okLabel: 'Ban all now', danger: true }))) return;
+    batchBanUsers([...triageSelected]);
+  }
+  function _triageBatchDR(){
+    if (!triageSelected.size) return;
+    batchDeathRow([...triageSelected]);
+  }
+
+  function renderTriageBatchBar(container, users){
     const bEl=container.querySelector('.gam-t-batch');
     if(!bEl) return;
-    if(triageSelected.size===0){ bEl.style.display='none'; return; }
+    if(triageSelected.size===0){ bEl.style.display='none'; bEl.innerHTML=''; return; }
     bEl.style.display='flex';
+    // v10.50.6: every selected account is LISTED here, always. The bar is
+    // sticky, so the list stays on screen wherever the mod has scrolled,
+    // whatever filter is active -- even when the row itself has moved to
+    // another section or out of the view. One that has since been banned is
+    // struck through rather than dropped: the mod picked it, the mod unpicks it.
+    const roster = getRoster();
+    // v10.50.8: a cluster is listed as ONE chip. Selected accounts that share
+    // an address (a cluster, as the tree defines it) used to be one chip each
+    // -- a 60-account raid was 60 chips. One chip per cluster now, carrying
+    // the count, with the accounts in its hover text. An account outside
+    // every cluster keeps its own chip.
+    const clusterOf = new Map();
+    if (Array.isArray(users)) getClusterGroups(users).forEach(g => g.members.forEach(u => clusterOf.set(u.username, g.hash)));
+    const clusterSel = new Map();
+    const soloSel = [];
+    [...triageSelected].forEach(name => {
+      const h = clusterOf.get(name);
+      if (h){ if (!clusterSel.has(h)) clusterSel.set(h, []); clusterSel.get(h).push(name); }
+      else soloSel.push(name);
+    });
+    const allBanned = (list) => list.every(n => { const r = roster[n.toLowerCase()]; return !!(r && r.status === 'banned'); });
+    const hoverList = (list) => { const rows = []; for (let i = 0; i < list.length; i += 4) rows.push(list.slice(i, i + 4).join(', ')); return rows.join('\n'); };
+    const chips = soloSel.map(name => {
+      const r = roster[name.toLowerCase()];
+      const done = !!(r && r.status === 'banned');
+      return `<span class="gam-t-chip${done ? ' gam-t-chip-done' : ''}" role="listitem" data-chip="${escapeHtml(name)}" title="${done ? 'Already banned -- still listed because you selected it' : 'Jump to this account'}">${escapeHtml(name)}<span class="gam-t-chip-x" role="button" tabindex="0" data-chip-x="${escapeHtml(name)}" title="Remove ${escapeHtml(name)} from the selection">\u2716</span></span>`;
+    }).join('') + Array.from(clusterSel.keys()).sort().map(hash => {
+      const list = clusterSel.get(hash);
+      const key = 'cluster:' + hash;
+      const title = list.length + ' account' + (list.length === 1 ? '' : 's') + ' from one address, selected -- ' + hoverList(list);
+      return `<span class="gam-t-chip gam-t-chip-cluster${allBanned(list) ? ' gam-t-chip-done' : ''}" role="listitem" data-chip="${escapeHtml(key)}" data-cluster-hash="${escapeHtml(hash)}" data-names="${escapeHtml(JSON.stringify(list))}" title="${escapeHtml(title)}">\u{1F5A5}\u{FE0F} ${escapeHtml(hash.slice(0, 10))}\u2026 \u00D7${list.length}<span class="gam-t-chip-x" role="button" tabindex="0" data-chip-x="${escapeHtml(key)}" title="Remove these ${list.length} accounts from the selection">\u2716</span></span>`;
+    }).join('');
     bEl.innerHTML=`
-      <span class="gam-t-batch-count">${triageSelected.size} selected</span>
-      <span style="flex:1"></span>
-      <button class="gam-t-batch-btn gam-t-batch-watch" data-action="watch">\u25C9 Watch all</button>
-      <button class="gam-t-batch-btn gam-t-batch-dr" data-action="deathrow">\u{1F480} Death Row (72h)</button>
-      <button class="gam-t-batch-btn gam-t-batch-ban" data-action="ban">\u2620 Ban all now</button>
-      <button class="gam-t-batch-btn gam-t-batch-cancel" data-action="cancel">\u2716 Cancel</button>
+      <div class="gam-t-batch-row">
+        <span class="gam-t-batch-count">${triageSelected.size} selected</span>
+        <span style="flex:1"></span>
+        <button class="gam-t-batch-btn gam-t-batch-watch" data-action="watch">\u25C9 Watch all</button>
+        <button class="gam-t-batch-btn gam-t-batch-dr" data-action="deathrow">\u{1F480} Death Row (72h)</button>
+        <button class="gam-t-batch-btn gam-t-batch-ban" data-action="ban">\u2620 Ban all now</button>
+        <button class="gam-t-batch-btn gam-t-batch-cancel" data-action="cancel">\u2716 Cancel</button>
+      </div>
+      <div class="gam-t-batch-chips" role="list" aria-label="Selected accounts">${chips}</div>
     `;
     bEl.querySelectorAll('.gam-t-batch-btn').forEach(btn=>{
       btn.addEventListener('click', async ()=>{
         const action=btn.dataset.action;
-        if(action==='cancel'){ triageSelected.clear(); refreshTriageConsole(); return; }
-        if(action==='ban'){
-          // v10.39.0 WS-A: styled confirm (Brave suppression => dead button).
-          if(!(await gamConfirm(`Ban ${triageSelected.size} user(s) NOW? This is irreversible.`, { okLabel: 'Ban all now', danger: true }))) return;
-          batchBanUsers([...triageSelected]); return;
-        }
-        if(action==='deathrow'){ batchDeathRow([...triageSelected]); return; }
+        // v10.50.6: the ONE way a selection is dropped on purpose.
+        if(action==='cancel'){ _triageSelClear(); refreshTriageConsole(); return; }
+        if(action==='ban'){ _triageBatchBan(); return; }
+        if(action==='deathrow'){ _triageBatchDR(); return; }
         triageSelected.forEach(username=>{
           if(action==='clear') rosterSetStatus(username,'cleared');
           else if(action==='watch'){
@@ -17779,10 +18637,42 @@ Analyze this comment against the community rules. Then write a brief, profession
             const wl=getWatchlist(); wl[username.toLowerCase()]={added:new Date().toISOString()}; saveWatchlist(wl);
           }
         });
-        triageSelected.clear();
+        _triageSelClear();
         refreshTriageConsole();
         snack(`Batch ${action}: done`,'success');
       });
+    });
+    // Chip body: jump to the account's row (or say why it is not on screen).
+    // The x: drop that one account.
+    // v10.50.8: a cluster chip stands for several accounts -- its X removes
+    // all of them, its body goes to the cluster's row in the tree.
+    bEl.querySelectorAll('.gam-t-chip').forEach(chip=>{
+      const clusterHash = chip.dataset.clusterHash;
+      let clusterList = null;
+      if (clusterHash){ try { clusterList = JSON.parse(chip.dataset.names || '[]'); } catch(_){} }
+      const name = clusterList ? null : chip.dataset.chip;
+      const _drop = () => { _triageToggleNames(clusterList || [name], false); refreshTriageConsole(); };
+      chip.addEventListener('click', e=>{
+        e.stopPropagation();
+        if (e.target.closest('[data-chip-x]')){ _drop(); return; }
+        if (clusterList){
+          const cnode = container.querySelector('[data-cluster-node="' + clusterHash + '"]');
+          if (!cnode){ snack('This cluster is not on screen right now -- it still goes with the next batch action', 'info'); return; }
+          const reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+          cnode.scrollIntoView({ block: 'center', behavior: reduce ? 'auto' : 'smooth' });
+          return;
+        }
+        const rows = Array.from(container.querySelectorAll('.gam-t-row')).filter(r => { const c = r.querySelector('.gam-t-check'); return c && c.dataset.user === name; });
+        const row = rows.find(r => r.offsetParent !== null);
+        if (!row){ snack(`${name} is selected but not on screen right now -- it still goes with the next batch action`, 'info'); return; }
+        const reduce = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        row.scrollIntoView({ block: 'center', behavior: reduce ? 'auto' : 'smooth' });
+        row.classList.remove('gam-t-row-flash');
+        void row.offsetWidth;
+        row.classList.add('gam-t-row-flash');
+      });
+      const x = chip.querySelector('[data-chip-x]');
+      if (x) x.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' '){ e.preventDefault(); e.stopPropagation(); _drop(); } });
     });
   }
 
@@ -17794,7 +18684,12 @@ Analyze this comment against the community rules. Then write a brief, profession
     // per-inmate execute+verify+audit+lock+stagger logic instead of
     // duplicating it here.
     const reason = getUsersBanReason();
-    usernames.forEach(username=>{
+    const roster = getRoster();
+    // v10.50.6: an account that is already banned (a chip kept from an
+    // earlier batch) is left alone -- it used to be relabelled 'deathrow'
+    // and its executed entry re-dated.
+    const toBan = usernames.filter(username => { const r = roster[username.toLowerCase()]; return !(r && r.status === 'banned'); });
+    toBan.forEach(username=>{
       const added = addToDeathRow(username, 0, reason, { fromUserAction: true });
       if (!added){
         const dr = getDeathRow();
@@ -17803,10 +18698,24 @@ Analyze this comment against the community rules. Then write a brief, profession
       }
       rosterSetStatus(username, 'deathrow');
     });
-    snack(`Queuing ${usernames.length} user(s) for immediate execution...`,'info');
-    triageSelected.clear();
+    snack(`Queuing ${toBan.length} user(s) for immediate execution...`,'info');
+    // v10.50.6: only the accounts this action consumed leave the selection --
+    // a hand-picked selection must survive a batch action made from the
+    // burst banner or the pattern popover, which pass their own names.
+    _triageToggleNames(toBan, false);
     refreshTriageConsole();
     await processDeathRow();
+    // v10.50.6: a ban that did not land keeps the account SELECTED and listed
+    // in the batch bar -- it is still waiting on Death Row and the reaper
+    // retries it on the next page load. It used to vanish with the rest.
+    try {
+      const after = getRoster();
+      const notBanned = toBan.filter(username => { const r = after[username.toLowerCase()]; return !r || r.status !== 'banned'; });
+      if (notBanned.length){
+        _triageToggleNames(notBanned, true);
+        if (IS_USERS_PAGE && typeof refreshTriageConsole === 'function') refreshTriageConsole();
+      }
+    } catch(_){}
   }
 
   async function batchDeathRow(usernames){
@@ -17823,7 +18732,8 @@ Analyze this comment against the community rules. Then write a brief, profession
       if(wasAdded){ rosterSetStatus(username,'deathrow'); logAction({type:'deathrow', user:username, delay:'72 hours', source:'users-batch'}); added++; }
     });
     const already = total - added;
-    triageSelected.clear();
+    // v10.50.6: only the accounts this action consumed leave the selection.
+    _triageToggleNames(usernames, false);
     refreshTriageConsole();
     if (added > 0 && already === 0){
       snack(`\u{1F480} ${added} queued for Death Row — auto-bans in 72h unless undone`, 'success');
@@ -17862,7 +18772,8 @@ Analyze this comment against the community rules. Then write a brief, profession
     head.innerHTML = `<span class="gam-t-carat">\u25BE</span> ${headerInnerHtml}`;
     head.addEventListener('click', e => {
       // avoid toggling when user clicks a link inside the header
-      if (e.target.closest('a,button')) return;
+      // v10.50.6: ...or a form control (the cluster tree's header carries them)
+      if (e.target.closest('a,button,label,select,input')) return;
       const nowCollapsed = !wrap.classList.contains('gam-t-section-collapsed');
       wrap.classList.toggle('gam-t-section-collapsed', nowCollapsed);
       setSetting('triageSectionCollapsed_' + key, nowCollapsed);
@@ -17881,6 +18792,10 @@ Analyze this comment against the community rules. Then write a brief, profession
     listEl.innerHTML='';
 
     const filtered=getFilteredUsers(users);
+
+    // v10.50.6: every "cluster" account in ONE collapsible tree, on top.
+    const ctree = buildClusterTree(users, filtered);
+    if (ctree) listEl.appendChild(ctree);
 
     const showGrouped=(triageFilter==='all' || triageFilter.startsWith('cluster-') || triageFilter==='suspect');
     const groups={new:[], deathrow:[], watching:[], cleared:[], banned:[]};
@@ -17941,6 +18856,7 @@ Analyze this comment against the community rules. Then write a brief, profession
         sec.body.appendChild(bulkBar);
 
         tards.forEach(u=>sec.body.appendChild(buildUserRow(u, { tard: true })));
+        _triageRevealSelected(sec, tards);
         listEl.appendChild(sec.wrap);
       }
 
@@ -18029,11 +18945,20 @@ Analyze this comment against the community rules. Then write a brief, profession
             revealToggle.textContent = '▸ ' + reviewedItems.length + ' reviewed (hidden) — show';
             const revealBody = document.createElement('div');
             revealBody.style.display = 'none';
-            let revealed = false;
+            // v10.50.6: a reviewed account the mod has selected must not sit
+            // behind a closed reveal -- open it, and say how many are in there.
+            const _selInReview = () => reviewedItems.filter(u => triageSelected.has(u.username)).length;
+            let revealed = _selInReview() > 0;
+            const _fmtRevealToggle = () => (revealed ? '\u25BE ' : '\u25B8 ') + reviewedItems.length + ' reviewed (hidden) \u2014 ' + (revealed ? 'hide' : 'show') + (_selInReview() ? ' (' + _selInReview() + ' selected)' : '');
+            revealToggle.textContent = _fmtRevealToggle();
+            if (revealed){
+              revealBody.style.display = '';
+              reviewedItems.forEach(u => revealBody.appendChild(buildUserRow(u)));
+            }
             revealToggle.addEventListener('click', function(){
               revealed = !revealed;
               revealBody.style.display = revealed ? '' : 'none';
-              revealToggle.textContent = (revealed ? '▾ ' : '▸ ') + reviewedItems.length + ' reviewed (hidden) — ' + (revealed ? 'hide' : 'show');
+              revealToggle.textContent = _fmtRevealToggle();
               if (revealed && revealBody.children.length === 0) {
                 reviewedItems.forEach(u => revealBody.appendChild(buildUserRow(u)));
               }
@@ -18045,6 +18970,7 @@ Analyze this comment against the community rules. Then write a brief, profession
         } else {
           items.forEach(u=>sec.body.appendChild(buildUserRow(u)));
         }
+        _triageRevealSelected(sec, items);
         listEl.appendChild(sec.wrap);
       });
     } else {
@@ -18065,6 +18991,23 @@ Analyze this comment against the community rules. Then write a brief, profession
         listEl.innerHTML='<div class="gam-t-empty">No users match this filter.</div>';
       }
     }
+    // v10.50.6: say which selected accounts the current view does not show.
+    try {
+      const onScreen = new Set(Array.from(listEl.querySelectorAll('.gam-t-check[data-user]')).map(n => n.dataset.user));
+      container.querySelectorAll('.gam-t-chip').forEach(chip => {
+        if (chip.classList.contains('gam-t-chip-done')) return;
+        if (chip.dataset.clusterHash){
+          // v10.50.8: a cluster chip is out of view when none of its accounts has a row in the list
+          let list = [];
+          try { list = JSON.parse(chip.dataset.names || '[]'); } catch(_){}
+          chip.classList.toggle('gam-t-chip-offview', !list.some(n => onScreen.has(n)));
+          return;
+        }
+        const off = !onScreen.has(chip.dataset.chip);
+        chip.classList.toggle('gam-t-chip-offview', off);
+        chip.title = off ? 'Selected, but not in the current view -- it still goes with the next batch action' : 'Jump to this account';
+      });
+    } catch(_){}
   }
 
   function buildUserRow(u, opts){
@@ -18147,8 +19090,8 @@ Analyze this comment against the community rules. Then write a brief, profession
 
     row.querySelector('.gam-t-check').addEventListener('click', e=>{
       e.stopPropagation();
-      if(triageSelected.has(u.username)) triageSelected.delete(u.username);
-      else triageSelected.add(u.username);
+      if(triageSelected.has(u.username)) _triageSelDelete(u.username);
+      else _triageSelAdd(u.username);
       refreshTriageConsole();
     });
 
@@ -18627,7 +19570,11 @@ Analyze this comment against the community rules. Then write a brief, profession
     if(mainContent){ mainContent.insertBefore(tc, mainContent.firstChild); }
     else { document.body.insertBefore(tc, document.body.firstChild); }
 
+    // v10.50.6: bring back the batch selection the mod left off with, then let
+    // the cluster auto-ban take its pass at the freshly scraped roster.
+    _triageSelRestore();
     refreshTriageConsole();
+    scheduleClusterAutoBan('load');
 
     // v5.4.0: sidebar-panel collapse/expand via carat headers. Persisted per key.
     tc.querySelectorAll('.gam-t-sb-head').forEach(h => {
@@ -18695,6 +19642,7 @@ Analyze this comment against the community rules. Then write a brief, profession
     });
 
     setInterval(()=>{
+      try { _tickClusterAutoCountdowns(); } catch(_){}
       document.querySelectorAll('.gam-t-countdown').forEach(el=>{
         const row=el.closest('.gam-t-row');
         if(!row) return;
@@ -19792,6 +20740,15 @@ Analyze this comment against the community rules. Then write a brief, profession
   function _isSinglePostViewNow(){
     return window.location.pathname.includes('/p/');
   }
+  // v10.50.3: /search?params=... pages. Search results are relevance-ordered:
+  // virtually every hit is older than the cutoff AND score>0 (that's why they
+  // surfaced), so the filter blanks the entire results list within seconds of
+  // render — "my search immediately disappears." Search is an intentional
+  // retrieval surface; the feed-skip convenience is hostile there. Live read,
+  // same SPA-staleness rule as the two gates above.
+  function _isSearchViewNow(){
+    return /^\/search(\/|$)/i.test(window.location.pathname);
+  }
   // v9.2.1: one-shot proof in DevTools console when the gate fires. Lets
   // the operator confirm the patch is actually loaded without typing
   // anything. Logs once per page load.
@@ -19801,7 +20758,7 @@ Analyze this comment against the community rules. Then write a brief, profession
     __v921FilterGateLogged = true;
     try {
       const totalPosts = document.querySelectorAll('.post').length;
-      console.info('%c[modtools v9.5.1] profile view detected — upvote/age filter is GATED OFF. ' + totalPosts + ' .post elements in DOM, all should remain visible.', 'color:#3dd68c;font-weight:700');
+      console.info('%c[modtools v10.50.3] protected view (' + window.location.pathname + ') — upvote/age filter is GATED OFF. ' + totalPosts + ' .post elements in DOM, all should remain visible.', 'color:#3dd68c;font-weight:700');
     } catch(_){}
   }
   function applyUpvoteAgeFilter(){
@@ -19814,9 +20771,10 @@ Analyze this comment against the community rules. Then write a brief, profession
     // reasoning inverts: the only .post on a /p/ page is the one the user
     // came to READ, and it is virtually always older than the cutoff with
     // score>0, so the filter would hide it within seconds of render.
+    // v10.50.3: also bail on /search pages — see _isSearchViewNow.
     // Live-read helper (not the stale IS_POST_PAGE const) so SPA title
     // navigation can't re-arm the filter mid-session.
-    if (_isProfileViewNow() || _isSinglePostViewNow()) {
+    if (_isProfileViewNow() || _isSinglePostViewNow() || _isSearchViewNow()) {
       _logFilterGateOnce();
       // Defensive un-hide: if the filter previously ran here (pre-fix, or
       // before SPA nav landed us on the profile) the posts are still
@@ -25217,6 +26175,12 @@ Analyze this comment against the community rules. Then write a brief, profession
   }
 
   function buildStatusBar(){
+    // v10.50.4: idempotency guard. init() has no re-entry dedup, so the auth
+    // banner's "Force re-hydrate -> Auth restored" path (which re-runs init)
+    // and any future second boot call would stack a SECOND bar on the page.
+    // The SPA-nav caller removes the old bar first, so this guard changes
+    // nothing for it; it only kills accidental double-builds.
+    if (document.getElementById('gam-status-bar')) return;
     // v5.2.1: icon-only compact bar. Text labels gone; native `title` gives tooltips.
     // Session = plain colored dot. Fallback = lock icon (closed/open). DR = skull + number.
     // Modmail bar merges in as a popover anchored to an envelope icon when on modmail pages.
@@ -26748,6 +27712,20 @@ Analyze this comment against the community rules. Then write a brief, profession
 /* WP-05.5: confirm-ban GO button sits on a danger-soft well so it is visually
    weightier than the benign Cancel sibling. Scoped to the ban actions row. */
 .gam-mc-actions #mc-ban-go{background:var(--gam-tok-danger-soft,rgba(240,64,64,0.12));border:1px solid var(--gam-tok-danger,${C.RED});box-shadow:inset 0 0 0 1px var(--gam-tok-danger,${C.RED})}
+/* v10.50.2 HOTFIX (C5 2026-10-19): BAN/SEND row unreachable. .gam-mc-body
+   inherits overflow:hidden from the chat-panel block (~line 20302) — same
+   class name, two components — so Mod Console tab content can clip below
+   the fold with NO scrollbar, stranding Cancel/BAN/Send off-screen
+   (Commander hit this live on the BAN + MESSAGE tabs). Fix: (a) un-clip
+   the console body so .gam-modal-body owns the scroll, (b) sticky-pin the
+   console action row to the scrollport bottom so the buttons are ALWAYS
+   visible in every dock mode / viewport / tab-wrap state. Scoped
+   #gam-mc-panel.gam-modal — the data-dock chat panel never carries
+   .gam-modal, so its composer (.gam-mc-send-row) is untouched. */
+#gam-mc-panel.gam-modal .gam-mc-body{overflow:visible}
+#gam-mc-panel.gam-modal .gam-mc-actions{position:sticky;bottom:-12px;z-index:3;margin:12px -14px 0;padding:10px 14px 12px;background:var(--gam-tok-surface-raised,${C.BG});border-top:1px solid var(--gam-tok-border-strong,${C.BORDER2})}
+.gam-modal{box-sizing:border-box}
+.gam-modal-dock{bottom:0;box-sizing:border-box}
 .gam-mc-field{margin-bottom:12px}
 .gam-mc-field label{display:block;font-size:11px;font-weight:600;color:${C.TEXT2};text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}
 .gam-mc-hint{font-size:10px;font-weight:400;color:${C.TEXT3};text-transform:none;letter-spacing:0;margin-left:8px}
@@ -27252,7 +28230,7 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
 .gam-t-cluster-clear{cursor:pointer;margin-left:4px;opacity:.7}
 .gam-t-cluster-clear:hover{opacity:1}
 /* WP-12 #3: batch-action bar sticky + fixed-height; actions truncate (no wrap). */
-.gam-t-batch{position:sticky;top:0;z-index:3;display:flex;align-items:center;gap:8px;padding:7px 10px;min-height:36px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;background:var(--gam-tok-info-soft,rgba(74,158,255,.07));border:1px solid var(--gam-tok-info-soft,rgba(74,158,255,.18));border-left:3px solid var(--gam-tok-info,#7cb8ff);border-radius:4px;margin-bottom:10px;font-size:11px;color:var(--gam-tok-ink,#e8e6e1)}
+.gam-t-batch{position:sticky;top:0;z-index:3;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:7px 10px;min-height:36px;background:var(--gam-tok-info-soft,rgba(74,158,255,.07));border:1px solid var(--gam-tok-info-soft,rgba(74,158,255,.18));border-left:3px solid var(--gam-tok-info,#7cb8ff);border-radius:4px;margin-bottom:10px;font-size:11px;color:var(--gam-tok-ink,#e8e6e1)}
 .gam-t-batch-count{flex-shrink:0;font-weight:700;color:var(--gam-tok-info,#7cb8ff)}
 .gam-t-batch .gam-t-batch-btn{flex-shrink:0;white-space:nowrap}
 .gam-t-batch-btn{background:var(--gam-tok-surface-panel,#181b20);border:1px solid var(--gam-tok-border,#2a2f38);border-radius:4px;padding:4px 12px;font:11px -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;color:var(--gam-tok-ink-muted,#b0b5bc);cursor:pointer;transition:all .15s}
@@ -27373,6 +28351,59 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
 .gam-t-act-reviewed:hover{background:var(--gam-tok-success-soft,rgba(61,214,140,.12));border-color:var(--gam-tok-success-soft,rgba(61,214,140,.3));color:var(--gam-tok-success,#3dd68c)}
 .gam-t-act-unreviewed:hover{background:var(--gam-tok-ink-faint-soft,rgba(122,118,114,.12));border-color:var(--gam-tok-ink-faint,#7a7672);color:var(--gam-tok-ink-faint,#7a7672)}
 .gam-t-empty{text-align:center;color:var(--gam-tok-ink-faint,#7a7672);padding:32px;font-size:13px}
+
+/* v10.50.6: the selection is always listed -- chips row inside the sticky batch bar */
+.gam-t-batch-row{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;min-height:22px}
+.gam-t-batch-chips{display:flex;flex-wrap:wrap;gap:4px;max-height:66px;overflow-y:auto;padding-top:6px;border-top:1px solid var(--gam-tok-info-soft,rgba(74,158,255,.18))}
+.gam-t-chip{display:inline-flex;align-items:center;gap:4px;max-width:240px;padding:1px 3px 1px 7px;border:1px solid var(--gam-tok-info-soft,rgba(74,158,255,.35));border-radius:999px;background:var(--gam-tok-info-soft,rgba(74,158,255,.10));color:var(--gam-tok-ink,#e8e6e1);font-size:10px;font-weight:600;cursor:pointer;white-space:nowrap}
+.gam-t-chip:hover{border-color:var(--gam-tok-info,#7cb8ff)}
+.gam-t-chip-offview{border-style:dashed;opacity:.78}
+.gam-t-chip-done{opacity:.6;text-decoration:line-through}
+.gam-t-chip-x{color:var(--gam-tok-ink-faint,#7a7672);font-size:10px;padding:0 3px;border-radius:50%}
+.gam-t-chip-x:hover{color:var(--gam-tok-danger,#f04040)}
+.gam-t-chip-x:focus-visible,.gam-t-check[role="checkbox"]:focus-visible,.gam-t-cnode-toggle:focus-visible{outline:2px solid var(--gam-tok-info,#7cb8ff);outline-offset:1px}
+@media (prefers-reduced-motion:no-preference){.gam-t-row-flash{animation:gamTFlash 1.2s ease-out 1}
+@keyframes gamTFlash{0%{box-shadow:0 0 0 2px var(--gam-tok-accent,#ff9933)}100%{box-shadow:0 0 0 0 transparent}}}
+.gam-t-section-selcount{font-style:normal;opacity:1;font-weight:700}
+/* v10.50.6: the IP-cluster tree */
+.gam-t-ctree .gam-t-section-head{flex-wrap:wrap;row-gap:7px;text-transform:none;letter-spacing:.2px;font-size:11px}
+.gam-t-ctree-tools{display:flex;align-items:center;gap:6px;margin-left:auto;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end}
+.gam-t-ctree-selall,.gam-t-ctree-auto{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:10px;font-weight:600;color:var(--gam-tok-ink-muted,#b0b5bc);white-space:nowrap}
+.gam-t-ctree-auto input{cursor:pointer;accent-color:var(--gam-tok-danger,#f04040)}
+.gam-t-ctree-mode{background:var(--gam-tok-surface-sunken,#050507);border:1px solid var(--gam-tok-border,#2a2f38);border-radius:4px;color:var(--gam-tok-ink,#e8e6e1);font-size:10px;padding:2px 4px}
+.gam-t-ctree-status{display:block;font-size:9px;color:var(--gam-tok-ink-faint,#7a7672);text-align:right;padding:0 8px 5px;min-width:0;overflow-wrap:anywhere}
+.gam-t-ctree.gam-t-section-collapsed .gam-t-ctree-status{display:none}
+.gam-t-cnode{margin:2px 0 6px 0;border:1px solid var(--gam-tok-border,#2a2f38);border-left:3px solid var(--gam-tok-warn,#f0a040);border-radius:4px;background:var(--gam-tok-warn-soft,rgba(240,160,64,.05))}
+.gam-t-cnode-collapsed{border-left-color:var(--gam-tok-border-strong,#3a3f48);background:transparent}
+.gam-t-cnode-head{display:flex;align-items:center;gap:6px;padding:5px 8px;cursor:default;user-select:none;font-size:11px;flex-wrap:wrap}
+.gam-t-cnode-head:hover{background:rgba(255,255,255,.03)}
+.gam-t-cnode-toggle{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.gam-t-cnode-collapsed .gam-t-carat{transform:rotate(-90deg)}
+.gam-t-cnode-collapsed .gam-t-cnode-rows{display:none}
+.gam-t-cnode-ip{font-family:'SF Mono','Cascadia Code','JetBrains Mono',Consolas,monospace;font-size:11px;font-weight:700;color:var(--gam-tok-warn,#f0a040);white-space:nowrap}
+.gam-t-cnode-sum{color:var(--gam-tok-ink-muted,#b0b5bc);white-space:nowrap}
+.gam-t-cnode-rows{margin:0 4px 4px 12px;padding-left:6px;border-left:1px dotted var(--gam-tok-border-strong,#3a3f48)}
+.gam-t-check-mix{background:var(--gam-tok-info-soft,rgba(74,158,255,.18));border-color:var(--gam-tok-info,#7cb8ff)}
+.gam-t-check-mix::after{content:'\u2212';color:var(--gam-tok-on-accent-light,#ffffff);font-size:11px;font-weight:700}
+.gam-t-cn-badge{font-size:9px;font-weight:700;padding:2px 7px;border-radius:3px;letter-spacing:.3px;max-width:460px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:help}
+.gam-t-cn-armed{background:var(--gam-tok-danger-soft,rgba(240,64,64,.15));color:var(--gam-tok-danger,#f04040);border:1px solid var(--gam-tok-danger,#f04040)}
+.gam-t-cn-done{background:var(--gam-tok-danger-soft,rgba(240,64,64,.12));color:var(--gam-tok-danger,#f04040)}
+.gam-t-cn-dr{background:var(--gam-tok-special-soft,rgba(167,139,250,.12));color:var(--gam-tok-special,#a78bfa)}
+.gam-t-cn-failed{background:var(--gam-tok-warn-soft,rgba(240,160,64,.15));color:var(--gam-tok-warn,#f0a040)}
+.gam-t-cn-held{background:var(--gam-tok-warn-soft,rgba(240,160,64,.15));color:var(--gam-tok-warn,#f0a040);border:1px dashed var(--gam-tok-warn,#f0a040)}
+.gam-t-cn-pending{background:var(--gam-tok-info-soft,rgba(74,158,255,.08));color:var(--gam-tok-info,#7cb8ff)}
+.gam-t-cn-stale{background:var(--gam-tok-surface-panel,#181b20);color:var(--gam-tok-ink-muted,#b0b5bc);border:1px dashed var(--gam-tok-border-strong,#3a3f48)}
+.gam-t-cn-undone{background:var(--gam-tok-success-soft,rgba(61,214,140,.12));color:var(--gam-tok-success,#3dd68c)}
+.gam-t-cn-undo{background:transparent;border:1px solid var(--gam-tok-danger,#f04040);border-radius:4px;color:var(--gam-tok-danger,#f04040);font-size:10px;font-weight:700;padding:2px 8px;cursor:pointer;white-space:nowrap}
+.gam-t-cn-undo:hover{background:var(--gam-tok-danger-soft,rgba(240,64,64,.15))}
+.gam-t-cn-undo:disabled{opacity:.5;cursor:progress}
+.gam-t-cn-dr{margin-left:auto;background:transparent;border:1px solid var(--gam-tok-special-soft,rgba(167,139,250,.3));border-radius:4px;color:var(--gam-tok-special,#a78bfa);font-size:10px;font-weight:700;padding:2px 8px;cursor:pointer;white-space:nowrap}
+.gam-t-cn-dr:hover{background:var(--gam-tok-special-soft,rgba(167,139,250,.15));border-color:var(--gam-tok-special,#a78bfa)}
+.gam-t-chip-cluster{border-color:var(--gam-tok-warn,#f0a040);background:var(--gam-tok-warn-soft,rgba(240,160,64,.10));color:var(--gam-tok-warn,#f0a040)}
+.gam-t-alert-autoban{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.gam-t-autoban-undo{margin-left:auto;background:var(--gam-tok-danger,#f04040);color:var(--gam-tok-on-accent-light,#ffffff);border:none;border-radius:4px;padding:5px 12px;font:700 11px -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;cursor:pointer;letter-spacing:.3px;text-transform:uppercase;transition:opacity .15s}
+.gam-t-autoban-undo:hover{opacity:.9}
+.gam-t-autoban-undo:disabled{opacity:.5;cursor:not-allowed}
 
 /* /ban page */
 .gam-ban-search-wrap{display:flex;gap:12px;align-items:center;margin:12px 0;padding:8px;background:${C.BG2};border:1px solid ${C.BORDER};border-radius:4px}
@@ -29996,7 +31027,12 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
           close();
           try { snack(`Welcome, ${data.username}`, 'success'); } catch(e){}
           // Re-run init so token-gated features (presence, crawler, titles) wire up.
-          try { setTimeout(() => { try { init(); } catch(e){} }, 400); } catch(e){}
+          // v10.50.4: drop the degraded pre-gate bar so init() rebuilds a clean
+          // one (buildStatusBar's guard would otherwise keep the stale red one).
+          try { setTimeout(() => {
+            try { const _sb = document.getElementById('gam-status-bar'); if (_sb) _sb.remove(); } catch(_e){}
+            try { init(); } catch(e){}
+          }, 400); } catch(e){}
           return;
         }
         if (resp.status === 401 || resp.status === 404){
@@ -32778,8 +33814,10 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
   }
   function __authLeadRecoverySteps() {
     return [
-      'You are the LEAD -- your saved token dropped out (Chrome evicted it). You do NOT need an invite from anyone.',
-      'Fastest fix: double-click GAW LEAD RESCUE on your desktop. It mints a fresh lead token and copies it to your clipboard (~10s, then a beep).',
+      // v10.50.4: plain-language rewrite (operator sim round 1): no "mint",
+      // no "token" jargon, "re-hydrate" — just what to do and the beep signal.
+      'You are the LEAD — your saved ModTools login dropped out (the browser cleared it). You do NOT need an invite from anyone.',
+      'Fastest fix: double-click GAW LEAD RESCUE on your desktop. About 10 seconds — you will hear a beep when it is done.',
       'Then click "Paste rescue token" below, press Ctrl+V, and click Save token. That is the whole fix.',
       'On v10.26.0+ this normally self-heals on its own. If you keep seeing it, tell Claude.'
     ];
@@ -32822,7 +33860,7 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
         if (reason === 'fetch_failed' || reason === 'no_response') {
           return [
             // v10.7.0 UIUX-06 B.2: rephrase "button below" to unambiguous placement reference
-            'Step 1 of 3: Click the Force re-hydrate button immediately below this banner. Wait 5 seconds.',
+            'Step 1 of 3: Click the Check again button immediately below this banner. Wait 5 seconds.',
             'Step 2 of 3: If the banner still shows, check https://greatawakening.win in a new tab. If the site itself is down, the worker is also down -- wait and try again later.',
             'Step 3 of 3: If the site loads but the banner persists, open DevTools (F12) > Console and paste the red error to your lead. This is a worker outage, not an extension problem.',
             'Still stuck? The worker may be rate-limiting you. Wait 2 minutes and reload.'
@@ -32852,7 +33890,7 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
         // Generic fallback
         return [
           'Auth check failed: ' + (reason || 'unknown') + '.',
-          'Try clicking "Force re-hydrate" below.',
+          'Try clicking "Check again" below.',
           (authResult && authResult.error) ? ('Error detail: ' + authResult.error) : 'Open DevTools console for more details.',
           'Still stuck? Ask your lead or open a bug report via the popup.'
         ];
@@ -32888,7 +33926,7 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;gap:6px;justify-content:flex-end';
       const btnRetry = document.createElement('button');
-      btnRetry.textContent = 'Force re-hydrate';
+      btnRetry.textContent = 'Check again';
       btnRetry.className = 'gam-toast-btn';
       btnRetry.style.cssText = 'padding:4px 10px;border:1px solid '+GAM_TOK.borderStrong+';background:'+GAM_TOK.surfaceOverlay+';color:'+GAM_TOK.ink+';border-radius:4px;cursor:pointer;font:inherit';
       btnRetry.addEventListener('click', async () => {
@@ -32906,6 +33944,10 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
             // Auth state is already hydrated in _secretsCache + SW vault at this point.
             btnRetry.textContent = 'Auth restored -- reloading UI...';
             try { b.remove(); } catch(_){}
+            // v10.50.4: drop the DEGRADED pre-gate bar so init() builds a clean
+            // full bar (its buildStatusBar guard would otherwise skip the rebuild
+            // and leave the forced-red degraded dot on a now-healthy session).
+            try { const _sb = document.getElementById('gam-status-bar'); if (_sb) _sb.remove(); } catch(_){}
             try { await init(); } catch(e){
               try { snack('Partial re-init: ' + (e.message || e), 'warn'); } catch(_){}
             }
@@ -32992,6 +34034,102 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
         console.log('%c[modtools v9.5.3] auth-fail banner shown', 'color:#f04040;font-weight:700', authResult);
       } catch(_){}
     } catch(_e){}
+  }
+
+  // v10.50.4 (C5 2026-10-24): degraded-bar shared state + applier. The auth
+  // gate (init) suppresses ALL UI — including the status bar and its local
+  // upvote/age time filter — whenever mod auth fails, which read to the
+  // Commander as "the status bar is gone". Restored behavior: with prior-mod
+  // evidence the bar still renders in degraded mode. _gamAuthFailedReason is
+  // the module-level handshake: init's gate-fail branch sets it (gate pass
+  // clears it), _handleNav's bar rebuild re-applies the degraded extras via
+  // _applyDegradedBarExtras so they survive SPA navigation. Idempotent and
+  // scoped: works on whatever bar is currently mounted, replaces its own
+  // elements first, self-clears its interval when the bar detaches.
+  let _gamAuthFailedReason = null;
+  let _gamDegradedFilterSyncIv = null;
+  function _applyDegradedBarExtras(reason){
+    try {
+      const bar = document.getElementById('gam-status-bar');
+      if (!bar) return;
+      try { const _oc = document.getElementById('gam-auth-degraded-chip'); if (_oc) _oc.remove(); } catch(_){}
+      try { const _od = document.getElementById('gam-degraded-filter'); if (_od) _od.remove(); } catch(_){}
+      // Standalone time filter ON the bar (grouped mode buries the QUEUE copy
+      // in a dropdown — the Commander's daily driver must be zero-extra-clicks).
+      const _df = el('select', { cls:'gam-bar-icon gam-bar-filter', id:'gam-degraded-filter',
+        title:'Time filter: hide feed posts older than the picked window that already have upvotes. Local feature — works while auth is offline.',
+        'aria-label':'Post time-period filter' });
+      ['off','4h','8h','12h'].forEach(v=>{
+        const o = document.createElement('option');
+        o.value = v;
+        o.textContent = v === 'off' ? '\u23F1' : `\u23F1 ${v}`;
+        _df.appendChild(o);
+      });
+      _df.value = getSetting('upvoteAgeFilter', 'off');
+      _df.addEventListener('change', ()=>{
+        setSetting('upvoteAgeFilter', _df.value);
+        try { const q = document.getElementById('gam-bar-filter'); if (q) q.value = _df.value; } catch(_) {}
+        applyUpvoteAgeFilter();
+        snack(`Filter: ${_df.value === 'off' ? 'off' : _df.value + '+ upvoted hidden'}`, 'info');
+      });
+      const _chip = el('button', { id:'gam-auth-degraded-chip', cls:'gam-bar-icon',
+        title:'AUTH OFFLINE (' + reason + ') — mod actions unavailable. Recovery steps are in the banner (top-right). Click to re-check.',
+        'aria-label':'Auth offline — click to re-check' }, '\u26A0 AUTH');
+      // setProperty 'important': the bar's own `.gam-bar-icon{color:...!important}`
+      // rule beats a plain inline color (QA round 1 shipped a gray chip).
+      try { _chip.style.setProperty('color', C.RED, 'important'); } catch(_) {}
+      _chip.style.width = 'auto'; _chip.style.minWidth = '0'; _chip.style.padding = '0 5px';
+      _chip.style.fontWeight = '700'; _chip.style.whiteSpace = 'nowrap';
+      _chip.addEventListener('click', async ()=>{
+        try {
+          const rv = await __validateModAuth();
+          if (rv && rv.ok){
+            snack('\u2713 Auth restored — reloading\u2026', 'success');
+            setTimeout(()=>{ try { location.reload(); } catch(_){} }, 1200);
+          } else {
+            snack('\u2717 Still offline (' + ((rv && rv.reason) || '?') + ') — follow the banner steps (top-right)', 'error');
+            try {
+              const bn = document.getElementById('gam-auth-fail-banner');
+              if (bn){
+                bn.scrollIntoView({ behavior:'smooth', block:'center' });
+                bn.style.outline = '3px solid #f04040'; bn.style.outlineOffset = '2px';
+                setTimeout(()=>{ try { bn.style.outline = ''; } catch(_){} }, 2500);
+              }
+            } catch(_){}
+          }
+        } catch(e){ snack('Auth check failed: ' + (e && e.message || e), 'error'); }
+      });
+      bar.appendChild(_df);
+      bar.appendChild(_chip);
+      // One display-sync interval: keeps the bar select aligned with the
+      // persisted setting (the QUEUE-menu select writes it too). Self-clears
+      // when this select detaches (bar replaced after recovery/reload).
+      if (_gamDegradedFilterSyncIv) { try { clearInterval(_gamDegradedFilterSyncIv); } catch(_){} _gamDegradedFilterSyncIv = null; }
+      _gamDegradedFilterSyncIv = setInterval(()=>{
+        try {
+          if (!_df.isConnected){ clearInterval(_gamDegradedFilterSyncIv); _gamDegradedFilterSyncIv = null; return; }
+          const s = getSetting('upvoteAgeFilter', 'off');
+          if (_df.value !== s) _df.value = s;
+        } catch(_) {}
+      }, 2000);
+      // Flat-mode companion (gam_status_bar_grouped=false): the session dot IS
+      // mounted on the bar there — paint it red with the reason. Scoped to
+      // this dot element so a post-recovery bar is never painted stale-red.
+      try {
+        const _dot = document.getElementById('gam-sess-pill');
+        if (_dot && _dot.isConnected){
+          const _paint = ()=>{
+            if (!_dot.isConnected) return;
+            try { _dot.style.setProperty('color', C.RED, 'important'); } catch(_) {}
+            _dot.title = 'AUTH OFFLINE (' + reason + ') — mod actions unavailable. Recovery steps: banner top-right. Click to re-check.';
+            _dot.setAttribute('aria-label', _dot.title);
+          };
+          _paint();
+          setTimeout(_paint, 1500); // re-assert after the async session probe settles
+          onSessionChange(()=>{ _paint(); }); // CSRF-green must not mask dead mod auth
+        }
+      } catch(_) {}
+    } catch(_) {}
   }
 
   async function init(){
@@ -33085,12 +34223,48 @@ select.gam-bar-icon{width:auto;min-width:38px;padding:0 4px;appearance:none;text
       try {
         console.log('%c[modtools v9.5.3] auth gate failed -- UI suppressed.', 'color:#f04040;font-weight:700', __authResult);
       } catch (_) {}
+      // v10.50.4 (C5 2026-10-24) STATUS-BAR DEGRADED MODE. Commander report:
+      // "the status bar is gone" — the WHOLE bar (including the upvote/age
+      // time filter, a LOCAL feature that needs no auth) vanished whenever
+      // this gate failed, because buildStatusBar() sits below it. The v5.2.1
+      // design the Commander learned on: bar ALWAYS renders, red session dot
+      // signals auth loss. The SPA-nav rebuild (~line 936) already builds the
+      // bar unconditionally after any navigation, so the initial-load hard
+      // gate was inconsistent with in-session behavior anyway. Restore the
+      // old UX while keeping the v9.3.0 security intent: pre-gate bar renders
+      // ONLY with prior-mod evidence (gam_was_lead from a past successful
+      // is_lead auth, or a stored-but-currently-failing mod token). A fresh /
+      // non-mod install still gets banner only. Degraded bar: session dot
+      // forced RED + reason in tooltip; mod actions already fail per-action
+      // without a valid worker token; recovery steps live in the banner.
+      const _priorModEvidence = (function(){
+        try {
+          if (getSetting('gam_was_lead', false) === true) return 'was_lead';
+          const _tok = (typeof getModToken === 'function') ? getModToken() : '';
+          if (_tok) return 'stored_token';
+          return '';
+        } catch(_) { return ''; }
+      })();
+      if (_priorModEvidence) {
+        try {
+          console.log('%c[modtools v10.50.4] auth gate failed but prior-mod evidence (' + _priorModEvidence + ') present — building DEGRADED status bar (AUTH chip + local time filter, mod actions offline)', 'color:#ff9933;font-weight:700');
+        } catch (_) {}
+        try { const _oldBar = document.getElementById('gam-status-bar'); if (_oldBar) _oldBar.remove(); } catch(_) {}
+        safeFeature('buildStatusBar', () => buildStatusBar());
+        // Module-level handshake: _handleNav's SPA rebuild re-applies the
+        // extras while offline; the gate-pass branch below clears it.
+        _gamAuthFailedReason = (__authResult && __authResult.reason) || 'unknown';
+        _applyDegradedBarExtras(_gamAuthFailedReason);
+      }
       try { __showAuthFailBanner(__authResult); } catch(e){}
       // Still arm the SPA watcher so a future navigation can re-run init if
       // the user logs into a mod account in this tab.
       try { installSpaWatcher(); } catch(e){}
       return;
     }
+    // v10.50.4: gate passed (fresh boot or auto-recover) — degraded extras
+    // must not survive into a healthy session (SPA rebuild checks this flag).
+    _gamAuthFailedReason = null;
 
     // v5.2.4: safe to call now - all `const`s are initialized.
     try { installSniffer(); } catch(e){ console.warn('[modtools] sniffer skip', e); }

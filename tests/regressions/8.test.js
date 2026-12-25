@@ -28,20 +28,21 @@ function it(name, fn) {
 
 // Any const referenced (directly or transitively) by a hoisted function
 // declaration reachable from early synchronous script execution must be
-// declared before this line. Chosen generously above the current hoist
-// site (~L62) and far below the earliest observed early-executing IIFE
-// (~L1617) -- wide enough to not be brittle, tight enough to catch a
-// regression back toward the original ~L27939 declaration site.
+// declared in the first 100 code lines and before the first reference.
 const SAFE_DECLARATION_THRESHOLD_LINE = 100;
 
 const MODTOOLS_PATH = path.join(__dirname, '..', '..', 'modtools.js');
 const src = fs.readFileSync(MODTOOLS_PATH, 'utf8');
-const lines = src.split('\n');
+// Count code lines from startup. Release history above the IIFE is variable.
+const lines = src.split('\n').filter(line => !/^\s*(?:\/\/|$)/.test(line));
 
 function findDeclarationLines(identifier) {
   const re = new RegExp('^\\s*const\\s+' + identifier + '\\s*=');
   const hits = [];
   lines.forEach((line, idx) => { if (re.test(line)) hits.push(idx + 1); });
+  const reference = new RegExp('\\b' + identifier + '\\b');
+  const firstUse = lines.findIndex(line => reference.test(line));
+  if (hits.length) assert.strictEqual(firstUse + 1, hits[0], identifier + ' used before declaration');
   return hits;
 }
 

@@ -1,13 +1,7 @@
-# Build for non-programmer operator: deploy the extension to the local Chrome
-# "load unpacked" folder. This is the ONLY deploy path that makes changes show
-# up in Commander's browser. The build-zip.ps1 script makes a Web Store ZIP; it
-# does NOT reach the live unpacked install. (This drift is what caused the
-# v10.49.2 incident where source edits never reached the browser.)
-#
-# WHAT THIS DOES: syntax-checks the 4 JS files -> copies the runtime file set
-# into the unpacked folder Chrome actually reads -> verifies the copy -> beeps.
-#
-# USAGE: pwsh -File scripts\deploy-unpacked.ps1   (double-click the .bat wrapper)
+<#
+  Deploy the published release to the existing GAW unpacked extension.
+  Refuse an unknown install, local edits, or a different extension identity.
+  Run with pwsh -File scripts/deploy-unpacked.ps1
 #>
 [CmdletBinding()]
 param([switch]$NoPause)
@@ -30,71 +24,45 @@ Write-Host 'No elevation needed. No data is deleted; files are overwritten in pl
 Write-Host ''
 
 $RepoRoot    = Split-Path -Parent $PSScriptRoot
-$ManifestPath= Join-Path $RepoRoot 'manifest.json'
-# The live unpacked path Chrome's Secure Preferences binds the extension ID to.
-# (Confirmed 2026-07-31: location=4 / load-unpacked, ID pfkfimhoefhodeoklmlacdehgmlngmgc.)
-$DeployDir   = 'D:\AI\_PROJECTS\dist\mod-tools dist'
+$DeployDir = 'D:\AI\_PROJECTS\dist\browser-ext-live\bibeneljldgefmgggajdjlalienkoghj'
 
 try {
-  Log "Source (repo): $RepoRoot"
+  . (Join-Path $PSScriptRoot 'ReleaseTools.ps1')
+  $release = Get-GawPublishedRelease
+  $version = $release.version
   Log "Deploy target: $DeployDir"
+  if ((Split-Path -Leaf $DeployDir) -cne $release.extensionId) { throw 'Unexpected extension target' }
+  $files = @($release.files.PSObject.Properties.Name)
+  & node (Join-Path $PSScriptRoot 'release.mjs') installed $DeployDir
+  if ($LASTEXITCODE -ne 0) { throw 'Unrecognized install. Preserve it and investigate before deploying.' }
 
-  # --- Pre-flight: manifest + version ---
-  if (-not (Test-Path $ManifestPath)) { throw "manifest.json not found at $ManifestPath" }
-  $manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json
-  $version  = $manifest.version
-  Log "Source version: $version" 'Cyan'
-  if (-not $version) { throw 'manifest.json has no version field' }
-
-  # --- Pre-flight: syntax-check all 4 JS files (never deploy broken JS) ---
-  $node = Get-Command node -ErrorAction SilentlyContinue
-  if (-not $node) { throw 'node not on PATH — cannot syntax-check; aborting deploy' }
-  foreach ($js in 'modtools.js','modtools-aux.js','popup.js','background.js') {
-    $p = Join-Path $RepoRoot $js
-    if (Test-Path $p) {
-      & node --check $p
-      if ($LASTEXITCODE -ne 0) { throw "$js failed Node parse check — deploy aborted, nothing copied" }
-      Log "$js parse: OK" 'DarkGray'
+  # Back up the existing verified files outside the browser directory.
+  $backup = Join-Path (Split-Path -Parent (Split-Path -Parent $DeployDir)) ("gaw-backup-" + [guid]::NewGuid())
+  New-Item -ItemType Directory -Path (Join-Path $backup 'icons') -Force | Out-Null
+  foreach ($name in $files) {
+    Copy-Item -LiteralPath (Join-Path $DeployDir $name) -Destination (Join-Path $backup $name)
+  }
+  Log "Previous release saved to $backup"
+  try {
+    foreach ($name in $files) {
+      Copy-Item -LiteralPath (Join-Path $RepoRoot $name) -Destination (Join-Path $DeployDir $name) -Force
     }
-  }
-
-  # --- Ensure deploy dir exists ---
-  if (-not (Test-Path $DeployDir)) {
-    New-Item -ItemType Directory -Path $DeployDir -Force | Out-Null
-    Log "Created deploy dir (was missing)" 'Yellow'
-  }
-
-  # --- Copy the runtime file set (matches what build-zip ships; no docs/tests/scripts) ---
-  $files = 'manifest.json','background.js','modtools.js','modtools-aux.js','popup.js','popup.css','popup.html','README.md'
-  Log "Copying $($files.Count) files..." 'Cyan'
-  foreach ($f in $files) {
-    $src = Join-Path $RepoRoot $f
-    if (Test-Path $src) {
-      Copy-Item $src (Join-Path $DeployDir $f) -Force
-      Log "  copied $f"
-    } else {
-      Log "  SKIP $f (not in source)" 'Yellow'
+    & node (Join-Path $PSScriptRoot 'release.mjs') verify --dir $DeployDir
+    if ($LASTEXITCODE -ne 0) { throw 'Verification of the deployed files failed' }
+  } catch {
+    foreach ($name in $files) {
+      Copy-Item -LiteralPath (Join-Path $backup $name) -Destination (Join-Path $DeployDir $name) -Force
     }
+    throw
   }
-  # Icons dir
-  $iconsSrc = Join-Path $RepoRoot 'icons'
-  if (Test-Path $iconsSrc) {
-    Copy-Item $iconsSrc\* (Join-Path $DeployDir 'icons') -Force -Recurse
-    Log '  synced icons/'
-  }
-
-  # --- Verify the copy took ---
-  $depMan = Get-Content (Join-Path $DeployDir 'manifest.json') -Raw | ConvertFrom-Json
-  if ($depMan.version -ne $version) { throw "Deployed version $($depMan.version) != source $version — copy failed" }
-  Log "Deployed version verified: $($depMan.version)" 'Green'
 
   # --- Final report buffer (AGENTS.md S0 step 1) ---
   $report = @(
     "DEPLOY REPORT - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
     "Source:  $RepoRoot (v$version)",
     "Target:  $DeployDir",
-    "Files:   $($files.Count) runtime files + icons/",
-    "Status:  SUCCESS — reload the extension in chrome://extensions to see changes",
+    "Files:   $($files.Count) verified files including icons",
+    "Status:  SUCCESS - reload the extension in chrome://extensions to see changes",
     "NOTE:    This script only updates the load-unpacked folder. Web Store publish still needs build-zip.ps1."
   ) -join "`n"
 

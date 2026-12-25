@@ -1,53 +1,53 @@
 {
-  "manifest_version": 3,
-  "name": "GAW ModTools",
-  "version": "10.50.1",
-  "description": "Moderator toolkit for greatawakening.win: Mod Console, shared flags, audit log, Death Row queue, mod-to-mod chat, and self-heal Maintenance routines.",
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAramwewDgo9ovmIDjYX/McKKmQAg7RaI5lkRlNGngoim7+F2IhOfGuu55l1o/1elP3pKf4LRIl86NG98RG2jc78nCNJAtIDQdkpW/EmWAat5gwn7HV2s6Qq3R7lgsGV7rCzrvrln474CljoQ42Tugqn1E2pAdXl0r0Gk12BKAB/Sa9sabWKoMVHC0tyz3c2dDXyhdosqftC1CXGysEqCXMTl70835rO+SSp0wi3wURr4YAFWrMX0b0DO8vEUyQ+oAZ2M3jj7W4wCzMITA7ZLeXzHKAe57JQjptbAxOsLiD2vEFVJ64NfvjlDGKamOVvEw+8v0HS9de1s1tDkkQt131QIDAQAB",
-  "icons": {
-    "16": "icons/icon16.png",
-    "48": "icons/icon48.png",
-    "128": "icons/icon128.png"
-  },
-  "action": {
-    "default_popup": "popup.html",
-    "default_title": "GAW ModTools",
-    "default_icon": {
+   "_csp_notes": "v10.11 REDTEAM-3: object-src tightened to none; connect-src pinned to worker+GAW only; img-src allows GAW avatars/thumbnails + data: URIs; font-src self for JetBrains Mono webfont. style-src keeps unsafe-inline pending TS-2 (v10.12 effort to refactor 38+ inline cssText sites before that can be removed).",
+   "action": {
+      "default_icon": {
+         "128": "icons/icon128.png",
+         "16": "icons/icon16.png",
+         "48": "icons/icon48.png"
+      },
+      "default_popup": "popup.html",
+      "default_title": "GAW ModTools"
+   },
+   "background": {
+      "service_worker": "background.js"
+   },
+   "content_scripts": [
+      {
+         "all_frames": false,
+         "js": [
+            "modtools.js",
+            "modtools-aux.js"
+         ],
+         "matches": [
+            "https://greatawakening.win/*",
+            "https://*.greatawakening.win/*"
+         ],
+         "run_at": "document_end"
+      }
+   ],
+   "content_security_policy": {
+      "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'self'; connect-src 'self' https://gaw-mod-proxy.gaw-mods-a2f2d0e4.workers.dev https://greatawakening.win https://*.greatawakening.win; img-src 'self' data: https://greatawakening.win https://*.greatawakening.win; style-src 'self' 'unsafe-inline'; font-src 'self';"
+   },
+   "description": "Moderator toolkit for greatawakening.win: Mod Console, shared flags, audit log, Death Row queue, mod-to-mod chat, and self-heal Maintenance routines.",
+   "host_permissions": [
+      "https://greatawakening.win/*",
+      "https://*.greatawakening.win/*",
+      "https://gaw-mod-proxy.gaw-mods-a2f2d0e4.workers.dev/*"
+   ],
+   "icons": {
+      "128": "icons/icon128.png",
       "16": "icons/icon16.png",
-      "48": "icons/icon48.png",
-      "128": "icons/icon128.png"
-    }
-  },
-  "permissions": [
-    "storage",
-    "alarms",
-    "cookies"
-  ],
-  "host_permissions": [
-    "https://greatawakening.win/*",
-    "https://*.greatawakening.win/*",
-    "https://gaw-mod-proxy.gaw-mods-a2f2d0e4.workers.dev/*"
-  ],
-  "content_scripts": [
-    {
-      "matches": [
-        "https://greatawakening.win/*",
-        "https://*.greatawakening.win/*"
-      ],
-      "js": [
-        "modtools.js",
-        "modtools-aux.js"
-      ],
-      "run_at": "document_end",
-      "all_frames": false
-    }
-  ],
-  "background": {
-    "service_worker": "background.js"
-  },
-  "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'self'; connect-src 'self' https://gaw-mod-proxy.gaw-mods-a2f2d0e4.workers.dev https://greatawakening.win https://*.greatawakening.win; img-src 'self' data: https://greatawakening.win https://*.greatawakening.win; style-src 'self' 'unsafe-inline'; font-src 'self';"
-  },
-  "_csp_notes": "v10.11 REDTEAM-3: object-src tightened to none; connect-src pinned to worker+GAW only; img-src allows GAW avatars/thumbnails + data: URIs; font-src self for JetBrains Mono webfont. style-src keeps unsafe-inline pending TS-2 (v10.12 effort to refactor 38+ inline cssText sites before that can be removed).",
-  "minimum_chrome_version": "116"
+      "48": "icons/icon48.png"
+   },
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1OJMEGvKTtC0YffCFaE2wfnzlDweYu4cVyACRLDZGcPAZcE/wkPk2H1iPHOIfQ5fMfvhYHrqpNCZvIaL4hlC3wEMlOALhPBn7vSA9fnIIHNFEIwG4/YEqcvF48jYHYQn+DmeMLSKc3RHZL796yK8Ml0qIdvBPFkuBpAFA9HtrgmruIA3QINcvuVq+k3CJ0FrSKRkC+W3KJmSpc9bU9lZU78VxmoM6lJUhyTCu4/qGBci1TFvCH3NKPFVPmbtFwz8VVy/VjDKUN7PSc2y+2sgkT1eM9TAswPc66DcS2tV4VE2ekVnKYsnntOZgIWTdiDV6l7yAKEMiNwqIQP/kPhQkwIDAQAB",
+   "manifest_version": 3,
+   "minimum_chrome_version": "116",
+   "name": "GAW ModTools",
+   "permissions": [
+      "storage",
+      "alarms",
+      "cookies"
+   ],
+   "version": "10.50.8"
 }

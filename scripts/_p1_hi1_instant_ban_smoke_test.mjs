@@ -31,11 +31,17 @@ const ipbEnd = SRC.indexOf('}', ipbRet) + 1;
 if (ipbStart < 0 || ipbRet < 0) { console.error('FATAL: instantPermaBan markers not found'); process.exit(2); }
 const ipbSrc = SRC.slice(ipbStart, ipbEnd);
 
+// Include the real selection helper so the test observes which accounts remain.
+const toggleStart = SRC.indexOf('function _triageToggleNames(names, on){');
+const toggleEnd = SRC.indexOf('\n  }', toggleStart);
+if (toggleStart < 0 || toggleEnd < 0) throw new Error('Missing selection helper');
+const toggleSrc = SRC.slice(toggleStart, toggleEnd + 4);
+
 // --- slice batchBanUsers ---
 const bbuStart = SRC.indexOf('async function batchBanUsers(usernames){');
 const bbuRet = SRC.indexOf('await processDeathRow();', bbuStart);
-const bbuEnd = SRC.indexOf('}', bbuRet) + 1;
-if (bbuStart < 0 || bbuRet < 0) { console.error('FATAL: batchBanUsers markers not found'); process.exit(2); }
+const bbuEnd = SRC.indexOf('\n  }', bbuRet) + 4;
+if (bbuStart < 0 || bbuRet < 0 || bbuEnd < 4) { console.error('FATAL: batchBanUsers markers not found'); process.exit(2); }
 const bbuSrc = SRC.slice(bbuStart, bbuEnd);
 
 // --- shared fake Death Row store + stubs ---
@@ -96,11 +102,15 @@ function makeEnv(seedDr = []) {
 {
   const futureExecuteAt = Date.now() + 72 * 3600 * 1000;
   const env = makeEnv([{ username: 'carol', reason: 'earlier', queuedAt: Date.now(), executeAt: futureExecuteAt, status: 'waiting' }]);
-  const fakeTriageSelected = { cleared: false, clear() { this.cleared = true; } };
+  const selected = new Set(['carol', 'dave', 'eve', 'outside']);
+  const getRoster = () => env._processCalls.length
+    ? { carol: {status:'banned'}, dave: {status:'banned'} } : {};
+  let saves = 0;
   const batchBanUsers = new Function(
     'snack', 'addToDeathRow', 'getUsersBanReason', 'getDeathRow', 'saveDeathRow', 'rosterSetStatus', 'processDeathRow', 'refreshTriageConsole', 'triageSelected',
-    bbuSrc + '\n return batchBanUsers;'
-  )(env.snack, env.addToDeathRow, env.getUsersBanReason, env.getDeathRow, env.saveDeathRow, env.rosterSetStatus, env.processDeathRow, env.refreshTriageConsole, fakeTriageSelected);
+    'getRoster', '_triageSelSave', 'IS_USERS_PAGE',
+    toggleSrc + '\n' + bbuSrc + '\n return batchBanUsers;'
+  )(env.snack, env.addToDeathRow, env.getUsersBanReason, env.getDeathRow, env.saveDeathRow, env.rosterSetStatus, env.processDeathRow, env.refreshTriageConsole, selected, getRoster, () => { saves++; }, true);
 
   await batchBanUsers(['carol', 'dave', 'eve']);
   const store = env._drStore();
@@ -109,7 +119,9 @@ function makeEnv(seedDr = []) {
   ck('batchBanUsers: fresh entries (dave, eve) are ~now', ['dave', 'eve'].every(u => Math.abs(store.find(d => d.username === u).executeAt - Date.now()) < 2000));
   ck('batchBanUsers: roster status set to deathrow for all 3', ['carol', 'dave', 'eve'].every(u => env._rosterCalls.some(c => c[0] === u && c[1] === 'deathrow')));
   ck('batchBanUsers: reaper fires exactly ONCE for the whole batch (not N times)', env._processCalls.length === 1);
-  ck('batchBanUsers: clears the triage selection', fakeTriageSelected.cleared);
+  ck('batchBanUsers: clears every completed selection', !selected.has('carol') && !selected.has('dave'));
+  ck('batchBanUsers: retains failed and unrelated selections', selected.size === 2 && selected.has('eve') && selected.has('outside'));
+  ck('batchBanUsers: persists removal and re-selection', saves === 2);
 }
 
 // --- static: the two violations no longer reference executeBan/apiBan at all ---
@@ -130,8 +142,9 @@ ck('batchBanUsers: fires the reaper (processDeathRow)', /processDeathRow\(\)/.te
 
 // --- static: the reaper + DR-flush + Mod-Console ban paths are untouched (scope check) ---
 const reaperStart = SRC.indexOf('async function processDeathRow(){');
-const reaperEnd = SRC.indexOf('async function openModConsole', reaperStart);
-const reaperSrc = SRC.slice(reaperStart, reaperStart > 0 ? reaperStart + 2000 : 0);
+const reaperEnd = SRC.indexOf('\n  }', reaperStart);
+if (reaperStart < 0 || reaperEnd < 0) throw new Error('Missing processDeathRow');
+const reaperSrc = SRC.slice(reaperStart, reaperEnd + 4);
 ck('processDeathRow (the reaper) still calls executeBan directly -- unchanged, still the only legit path', /executeBan\(inmate\.username/.test(reaperSrc));
 
 console.log('=== ' + pass + ' passed, ' + fail + ' failed ===');

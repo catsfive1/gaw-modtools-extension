@@ -1,0 +1,17 @@
+{
+  "version": "10.50.8",
+  "extensionId": "bibeneljldgefmgggajdjlalienkoghj",
+  "files": {
+    "background.js": "68ddec72a30fe754a5186a42ba3ad7bca55182390b573c91db2e0544897978d5",
+    "manifest.json": "a3e04f60dd2eed226b0966f62a5583512dbcf19b703127f1924e7796861fa3c4",
+    "modtools-aux.js": "f34e4cd2c3a789824d156c6fe2eb38d832eb81dc87b4e21bb0cbbc8f538282ff",
+    "modtools.js": "bf5b1e5ca2c6e647bd82f1aacc83beb2dd493be454c90a40dfc834f1451cbba1",
+    "popup.css": "8af47b951d3bd847249c4a42c206666b487d15673ca55044bb73f67d2619ce9b",
+    "popup.html": "a98e7bfdd00c2c9a393c392708acf6d60743487fe86c334c2cf935a019ee7fe0",
+    "popup.js": "a685d6c45f7c1fb4575f1340741028dce595dcae89040585856f0cf695476284",
+    "README.md": "88dea58e7fc70ba0992a25552221c497b4093f0e14e7e3bc1be74f121bbcc042",
+    "icons/icon128.png": "7ae95431b8211a3927208578dae292d6e1c75063cd9e49a14af7160feb6fd8a6",
+    "icons/icon16.png": "fc7826d48d161240a7197d75dae688cd81aa50201de7cd645453a8b2e4edb83d",
+    "icons/icon48.png": "c7155a2f35a8f2e447fbcceb237b7340fbb1098d3bb7ae3fefb52b5a4a87513b"
+  }
+}

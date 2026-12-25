@@ -17,13 +17,14 @@ ok(fnEnd !== -1 && fnEnd > fnStart, 'renderTriageToolbar delimiter found after i
 const body = SRC.slice(fnStart, fnEnd);
 
 // 1) escapeHtml wraps every prefix interpolation in the burst banner
-ok(body.includes('IP range ${escapeHtml(prefix)}.x.x'), 'banner text prefix escaped');
+ok(body.includes('accounts registered from one address (${escapeHtml(prefix.slice(0, 10))}'), 'banner text prefix escaped');
 ok(body.includes('data-cluster="${escapeHtml(prefix)}"'), 'data-cluster attr escaped');
 ok(body.includes('data-cluster-select="${escapeHtml(prefix)}"'), 'data-cluster-select attr escaped');
 ok(body.includes('data-cluster-dr="${escapeHtml(prefix)}"'), 'data-cluster-dr attr escaped');
 // and no RAW ${prefix} interpolation remains in the banner template line
 const bannerLine = body.split('\n').find(l => l.includes('Burst detected:</b>')) || '';
-ok(!bannerLine.includes('${prefix}'), 'no unescaped ${prefix} left in banner template');
+ok(bannerLine.length > 0 && !/\$\{[^}]*\bprefix\b/.test(bannerLine.replaceAll('${escapeHtml(', 'escaped(')),
+   'no raw prefix expression in banner template');
 
 // 2) all-clear empty state: only when nothing else rendered, ok-toned class
 const acIdx = body.indexOf('gam-t-alert-ok');

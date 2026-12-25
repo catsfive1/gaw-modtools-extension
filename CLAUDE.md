@@ -1,6 +1,6 @@
 # GAW MOD TOOLS — Project Brief for Claude
 
-**Repo:** `D:\AI\_PROJECTS\modtools-ext\`
+**Repo:** [catsfive1/gaw-modtools-extension](https://github.com/catsfive1/gaw-modtools-extension), branch `master`
 **Type:** Chrome MV3 extension, distributed unpacked + via Chrome Web Store
 **Companion:** `D:\AI\_PROJECTS\cloudflare-worker\` (gaw-mod-proxy worker)
 **Sister project:** `D:\AI\_PROJECTS\post-master\` (POST MASTER extension; see `MERGE-PLAN.md` there)
@@ -41,53 +41,18 @@ sessions. Internalize them — they override politeness defaults:
 
 ---
 
-## Build & install workflow (canonical)
+## Build & install workflow
 
-Commander runs the extension via **"Load unpacked"** in `chrome://extensions`,
-pointing at:
+Follow the [release instructions](.github/README.md). Start from GitHub master
+in an isolated checkout. Keep local work in progress separate. The only source
+for a release is a merged commit with a passing GAW release integrity check.
+Never patch the unpacked folder directly. The old mod-tools dist folder
+belongs to an earlier extension identity.
 
-```
-D:\AI\_PROJECTS\dist\mod-tools dist\
-```
-
-**That folder is NOT the source.** The source is the repo root. Editing
-source files alone does **not** update the running extension — Chrome
-only sees `dist\mod-tools dist\`.
-
-### Build script (one command, end of story)
-
-```powershell
-pwsh -File D:\AI\_PROJECTS\modtools-ext\scripts\build-zip.ps1 -NoPause
-```
-
-This script does THREE things in order (as of v9.2.3):
-
-1. Stages files + builds `D:\AI\_PROJECTS\dist\gaw-modtools-chrome-store-v<X.Y.Z>.zip`
-   (used for Chrome Web Store distribution + invites to other mods)
-2. **Wipes and re-extracts** the ZIP contents into `D:\AI\_PROJECTS\dist\mod-tools dist\`
-   so Commander's "Load unpacked" install picks up the new build
-3. Reports SHA256 + size + parses `modtools.js` with `node --check`
-
-After the script finishes Commander:
-
-- Goes to `chrome://extensions`
-- Clicks the **reload arrow ↻** on the GAW ModTools card
-- Hard-refreshes greatawakening.win (Ctrl+Shift+R)
-
-**If the auto-extract step ever disappears from `build-zip.ps1`, fix it.**
-Without it, Commander has to manually unzip after every build, which is
-exactly the regression that bit us during v9.2.2 → v9.2.3.
-
-### Versioning checklist (every release)
-
-Bump these in lockstep:
-
-1. `manifest.json` → `"version": "X.Y.Z"`
-2. `modtools.js` → `const VERSION = 'vX.Y.Z';` (around line 34)
-
-Historical version-string comments inside the code (`// v9.2.1: ...`)
-are documentation — leave them; they record which release introduced a
-behavior. Only the two values above are runtime-checked.
+The manifest supplies the runtime version. Bump it for file changes, run
+`node scripts/release.mjs record` and commit the receipt with the release.
+The archive builder and local installer are separate operations. Only the
+installer may update the verified browser folder.
 
 ### Worker companion deploy (when worker changes)
 
@@ -134,7 +99,7 @@ is load-bearing for the whole security story.
 | `modtools.js` | Content script (~16k lines) — UI, RPC, polling, firehose, mod chat |
 | `background.js` | SW: token vault (`secretCache`), RPC router, alarms, version-check, storage.onChanged sync |
 | `popup.html` / `popup.js` / `popup.css` | Toolbar popup: token entry, rotation roster |
-| `scripts/build-zip.ps1` | Build + auto-extract (CANONICAL release path) |
+| `scripts/build-zip.ps1` | Build and verify distribution ZIP |
 | `scripts/provision-mod-token.ps1` | Lead-side: mint a fresh token for a specific mod |
 | `scripts/_emergency_recover_token.ps1` | Emergency: directly UPDATE mod_tokens (sets token=NULL, only token_hash) |
 
@@ -289,11 +254,11 @@ copy block** so he doesn't have to select-copy a 50-line dump:
 After any non-trivial change:
 
 1. Make edits surgically.
-2. Bump version (manifest + `modtools.js` `VERSION`).
-3. `node --check` every .js file. Validate `manifest.json` parses.
-4. Run `pwsh -File scripts/build-zip.ps1 -NoPause`.
-5. Verify the auto-extract landed (`mod-tools dist\manifest.json` shows
-   the new version).
+2. Bump the manifest version and update the release record.
+3. Run the release checks, open a pull request and merge after verification.
+4. From a clean GitHub master checkout run `pwsh -File scripts/build-zip.ps1 -NoPause`.
+5. For local deployment run `pwsh -File scripts/deploy-unpacked.ps1 -NoPause`
+   and verify the installed files.
 6. If worker changed: `npx wrangler deploy` then curl-probe BOTH auth
    paths.
 7. Brief reply summarizing what shipped: file path of the zip, version,
@@ -328,9 +293,8 @@ Before responding to anything, take 30 seconds:
 - Don't tell Commander to "drag the ZIP onto the extensions page" —
   that triggers the Web Store install flow and fails for unpacked dev
   installs. The reload arrow on the existing card is the entire
-  upgrade workflow once `mod-tools dist\` is fresh.
-- Don't ask Commander to manually unzip into `mod-tools dist\`. The
-  build script does it now. If it stops doing it, fix the build script.
+  upgrade workflow after verified deployment.
+- Use the guarded unpacked installer to update the browser.
 - Don't propose Remove + Reinstall as a first move. The reload arrow is
   faster, safer, and preserves the install path. Remove + Reinstall is
   for when the extension is actually broken (rare).
@@ -361,7 +325,3 @@ pull these in unless he asks:
   `^[A-Za-z0-9_-]{32,256}$` accepts up to 256 chars, which is wider
   than necessary. v9.2.3 mitigated by not pre-filling the input;
   could tighten the regex to `{32,128}` later.
-- **Auto-extract hardening on permission-denied** — if Commander's
-  extension is loaded from `mod-tools dist\` and a file is locked by
-  Chrome at extract time, the build script logs WARN but doesn't fail.
-  Could add retry-with-backoff if it ever bites.

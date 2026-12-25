@@ -264,6 +264,16 @@ function __tokShowRecovery() {
     h.textContent = '⚠ Your saved token was rejected';
     var p = document.createElement('div');
     p.textContent = "You're a returning mod, not a new one — your token expired or was rotated. Paste a fresh token below (the \"I have a token\" path), or double-click RECOVER-LEAD-ACCESS.bat to mint one (it copies the new token to your clipboard).";
+    // v10.50.5: a lockout after a browser crash / full disk is a LOST KEY, not a
+    // rejected token -- say what actually happened. The paste path is kept: it
+    // works again in this state (see _cryptClearOrphanedCiphertext in background.js).
+    try {
+      chrome.storage.local.get('gam_key_orphaned', function (r) {
+        if (!r || !r.gam_key_orphaned || !p.isConnected) return;
+        h.textContent = '⚠ The browser lost the key to your saved login';
+        p.textContent = 'This happens after a browser crash or when the disk is full. Your access on the server is untouched. Paste a fresh token below (the "I have a token" path), or double-click RECOVER-LEAD-ACCESS.bat to mint one (it copies the new token to your clipboard).';
+      });
+    } catch (_) {}
     var b = document.createElement('button');
     b.type = 'button';
     b.className = 'pop-btn pop-btn-ghost';
