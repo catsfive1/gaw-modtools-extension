@@ -11,6 +11,19 @@ actions visible. The extension reads its version from the manifest.
 The repository now checks the release file hashes, extension identity and
 version progression. Building a ZIP is separate from updating an installation.
 
+## 10.50.3
+
+Search results stay visible after the page loads and when you navigate to
+another search without reloading. The feed's age and upvote filters skip
+`/search` and its subpaths. The visibility rule also protects results
+when GAW Awesomizer is enabled.
+
+## 10.50.2
+
+The Mod Console keeps the Cancel, Ban and Send actions within reach on
+short screens and when tabs wrap. The console body scrolls and the action
+row stays pinned to the bottom. The chat composer is unchanged.
+
 ## v10.50.1 -- FIX: the recurring lead-lockout loop (rescue "worked" but the banner came back)
 
 Commander hit the LEAD ACCESS DROPPED banner again after running GAW LEAD RESCUE
