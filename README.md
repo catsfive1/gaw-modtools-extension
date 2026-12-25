@@ -1,4 +1,4 @@
-# GAW ModTools
+﻿# GAW ModTools
 
 Professional moderator toolkit for [greatawakening.win](https://www.greatawakening.win/).
 

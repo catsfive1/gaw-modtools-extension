@@ -1,0 +1,13 @@
+# Preserve the exact bytes of verified unpacked releases across OS checkouts.
+/manifest.json -text
+/modtools.js -text
+/modtools-aux.js -text
+/background.js -text
+/popup.js -text
+/popup.html -text
+/popup.css -text
+/README.md -text
+/icons/*.png binary
+/scripts/*.mjs text eol=lf
+/.github/workflows/*.yml text eol=lf
+/release/*.json text eol=lf

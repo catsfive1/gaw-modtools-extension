@@ -1,4 +1,16 @@
 ﻿# GAW ModTools — CHANGELOG
+
+## 10.50.8 (2026-12-06)
+
+Restored the independently verified December release to the default branch.
+The unpacked files retain the December public extension key, icons and exact
+line endings. In user triage, a registration cluster is selected and queued
+as a single unit. Batch actions preserve unrelated selections and keep failed
+actions visible. The extension reads its version from the manifest.
+
+The repository now checks the release file hashes, extension identity and
+version progression. Building a ZIP is separate from updating an installation.
+
 ## v10.50.1 -- FIX: the recurring lead-lockout loop (rescue "worked" but the banner came back)
 
 Commander hit the LEAD ACCESS DROPPED banner again after running GAW LEAD RESCUE

@@ -42,19 +42,6 @@ if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir | O
 $log = New-Object System.Collections.ArrayList
 function Say { param($msg, $color='Cyan'); Write-Host $msg -ForegroundColor $color; [void]$log.Add($msg) }
 
-# --- Validate target ----------------------------------------------------
-Say "Publish target: $DriveRoot"
-if (-not (Test-Path $DriveRoot)) {
-    Say "Target folder does not exist. Creating..." 'Yellow'
-    try {
-        New-Item -ItemType Directory -Path $DriveRoot -Force | Out-Null
-        Say "  created" 'Green'
-    } catch {
-        Say "FAILED to create $DriveRoot : $_" 'Red'
-        exit 2
-    }
-}
-
 # --- Step 1: build ------------------------------------------------------
 Say ""
 Say "=== Step 1: build extension =================================" 'Yellow'
@@ -71,23 +58,16 @@ try {
     exit 2
 }
 
-# --- Step 2: locate latest ZIP -----------------------------------------
-Say ""
-Say "=== Step 2: locate built artifact ===========================" 'Yellow'
-$zips = Get-ChildItem -Path $DistRoot -Filter 'gaw-modtools-chrome-store-v*.zip' |
-        Sort-Object LastWriteTime -Descending
-if (-not $zips -or $zips.Count -eq 0) {
-    Say "No ZIP found in $DistRoot" 'Red'
-    exit 2
+# Use the exact version just built, even if another archive has a newer timestamp.
+. (Join-Path $PSScriptRoot 'ReleaseTools.ps1')
+$release = Get-GawPublishedRelease
+$semver = $release.version
+$latestZip = Get-Item -LiteralPath (Join-Path $DistRoot "gaw-modtools-chrome-store-v$semver.zip")
+Test-GawArchive $latestZip.FullName $release
+Say "Verified $($latestZip.Name)"
+if (-not (Test-Path $DriveRoot)) {
+    New-Item -ItemType Directory -Path $DriveRoot -Force | Out-Null
 }
-$latestZip = $zips[0]
-Say "  $($latestZip.Name) ($([math]::Round($latestZip.Length/1KB)) KB)"
-
-# Read manifest version for VERSION.txt
-$manifestPath = Join-Path $RepoRoot 'manifest.json'
-$manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
-$semver = $manifest.version
-Say "  manifest version: $semver"
 
 # Compute sha256
 $hash = (Get-FileHash -Path $latestZip.FullName -Algorithm SHA256).Hash.ToLower()
@@ -222,8 +202,10 @@ Say "=== Step 4: copy ZIPs to drive ===============================" 'Yellow'
 $verDest    = Join-Path $DriveRoot $latestZip.Name
 $latestDest = Join-Path $DriveRoot 'gaw-modtools-LATEST.zip'
 Copy-Item -Path $latestZip.FullName -Destination $verDest -Force
+Test-GawArchive $verDest $release
 Say "  $verDest"
 Copy-Item -Path $latestZip.FullName -Destination $latestDest -Force
+Test-GawArchive $latestDest $release
 Say "  $latestDest"
 
 # --- Step 4b: extract ZIP to an `unpacked/` folder so mods can ----------

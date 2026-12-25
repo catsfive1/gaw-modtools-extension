@@ -1,0 +1,35 @@
+name: GAW release
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: GAW release integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify extension identity, inventory, checksums and version
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/release.mjs verify --base "$BASE"
+      - name: Exercise release safeguards
+        run: node --test scripts/release.test.mjs
+      - name: Run the extension regression suites
+        run: |
+          for suite in scripts/_*_smoke_test.mjs tests/regressions/*.test.js; do
+            node "$suite"
+          done
+      - name: Verify a distribution ZIP without deploying
+        shell: pwsh
+        run: ./scripts/test-release-archive.ps1

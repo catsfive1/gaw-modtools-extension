@@ -163,7 +163,20 @@ class _KeyOrphanError extends Error {
 }
 
 // -- _cryptInit: get-or-create device key persisted in IDB --
+// v10.50.5: single-flight. The module cache only fills AFTER the first run
+// completes, so two concurrent first-time callers both saw "no key" and each
+// minted one -- the second _idbPut replaced the first key while the first
+// caller was already encrypting under it, leaving ciphertext nobody can
+// decrypt (a self-inflicted orphan). Concurrent callers now share one run.
+let _cryptInitPromise = null;
 async function _cryptInit() {
+  if (_deviceKey) return _deviceKey;
+  if (!_cryptInitPromise) {
+    _cryptInitPromise = _cryptInitUncached().finally(function () { _cryptInitPromise = null; });
+  }
+  return _cryptInitPromise;
+}
+async function _cryptInitUncached() {
   if (_deviceKey) return _deviceKey;
   try {
     var db = await _idbOpen();
@@ -182,7 +195,7 @@ async function _cryptInit() {
     var _hasCiphertext = false;
     try {
       if (chrome.storage && chrome.storage.local) {
-        var _gs = await chrome.storage.local.get('gam_settings');
+        var _gs = await chrome.storage.local.get(['gam_settings', 'gam_key_orphaned']);
         var _s = (_gs && _gs.gam_settings) || {};
         if (_cryptIsEncrypted(_s.workerModToken_encrypted) || _cryptIsEncrypted(_s.leadModToken_encrypted)) {
           _hasCiphertext = true;
@@ -199,7 +212,11 @@ async function _cryptInit() {
       _idbAvailable = true; // IDB itself works; the key is just gone
       _deviceKey = null;
       // Persist the flag so the popup's recovery banner + any future boot knows.
-      try { await chrome.storage.local.set({ gam_key_orphaned: Date.now() }); } catch (_) {}
+      // v10.50.5: write once. Every orphaned boot re-wrote this stamp (two disk
+      // writes + a storage.onChanged broadcast per RPC for the whole lockout).
+      if (!_gs || !_gs.gam_key_orphaned) {
+        try { await chrome.storage.local.set({ gam_key_orphaned: Date.now() }); } catch (_) {}
+      }
       try { console.error('[ModTools v10.49.6 CRYPT] KEY ORPHAN: ciphertext exists but device key is missing. Refusing to mint a new key — operator must re-paste token (recovery UI will engage).'); } catch (_) {}
       throw new _KeyOrphanError('device key missing while ciphertext exists — refusing to orphan existing tokens');
     }
@@ -218,6 +235,26 @@ async function _cryptInit() {
     _idbAvailable = false;
     _deviceKey = null;
     throw new Error('_cryptInit failed: ' + (e && e.message || String(e)));
+  }
+}
+
+// v10.50.5 (lockout fix): drop ciphertext whose device key is gone. Called ONLY
+// from the validated re-paste paths (authValidateToken / authValidateLeadToken),
+// i.e. after the worker accepted a fresh token -- never at boot, where the
+// Phase-1 guard above keeps refusing to mint so a readable vault is never
+// orphaned by accident. Once the caller re-encrypts, the next
+// _writeTokenBackup() rebuilds the removed backup under the new key.
+async function _cryptClearOrphanedCiphertext() {
+  const cur = await chrome.storage.local.get(['gam_settings', 'gam_token_backup_v1']);
+  const base = Object.assign({}, (cur && cur.gam_settings) || {});
+  let touched = false;
+  ['workerModToken_encrypted', 'leadModToken_encrypted'].forEach(function (k) {
+    if (_cryptIsEncrypted(base[k])) { delete base[k]; touched = true; }
+  });
+  if (touched) await chrome.storage.local.set({ gam_settings: base });
+  const bak = cur && cur.gam_token_backup_v1;
+  if (bak && (_cryptIsEncrypted(bak.worker_enc) || _cryptIsEncrypted(bak.lead_enc))) {
+    await chrome.storage.local.remove('gam_token_backup_v1');
   }
 }
 
@@ -477,7 +514,7 @@ async function loadSecrets() {
     // v10.11 T1 (REDTEAM-1): decrypt encrypted token blobs from local storage.
     if ((!s.workerModToken && !s.leadModToken) && chrome.storage && chrome.storage.local) {
       try {
-        const localOut = await chrome.storage.local.get('gam_settings');
+        const localOut = await chrome.storage.local.get(['gam_settings', 'gam_auth_failed']);
         const ls = (localOut && localOut.gam_settings) || {};
 
         let workerPlain = '';
@@ -526,7 +563,8 @@ async function loadSecrets() {
 
         // v10.49.6: if the device key is orphaned AND we couldn't recover from
         // plaintext/backup, engage recovery so the operator sees the re-paste banner.
-        if (_keyOrphaned && !workerPlain && !leadPlain) {
+        // v10.50.5: write once (see the matching guard on gam_key_orphaned).
+        if (_keyOrphaned && !workerPlain && !leadPlain && (!localOut || !localOut.gam_auth_failed)) {
           try { await chrome.storage.local.set({ gam_auth_failed: Date.now() }); } catch (_) {}
           try { console.error('[ModTools v10.49.6 CRYPT] device key orphaned — recovery UI engaged (gam_auth_failed set). Operator must re-paste token.'); } catch (_) {}
         }
@@ -2809,16 +2847,34 @@ const RPC_HANDLERS = {
           }
           if (chrome.storage && chrome.storage.local) {
             const cur = await chrome.storage.local.get('gam_settings');
-            const base = { ...((cur && cur.gam_settings) || {}) };
+            let base = { ...((cur && cur.gam_settings) || {}) };
             // Encrypt — mandatory, not opportunistic.
             let encBlob;
             try {
               encBlob = await _cryptEncrypt(candidate);
             } catch (encErr) {
-              // Encryption failed. Do NOT fall back to plaintext (that was the
-              // v10.11.1 band-aid we're removing). Surface the error so the
-              // caller/popup can tell the operator something is wrong.
-              return { ok: false, status: 0, error: 'token encryption failed: ' + (encErr && encErr.message || encErr) };
+              if (!(encErr && encErr.isKeyOrphan)) {
+                // Encryption failed. Do NOT fall back to plaintext (that was the
+                // v10.11.1 band-aid we're removing). Surface the error so the
+                // caller/popup can tell the operator something is wrong.
+                return { ok: false, status: 0, error: 'token encryption failed: ' + (encErr && encErr.message || encErr) };
+              }
+              // v10.50.5 (lockout fix): the worker just ACCEPTED this token, so a
+              // fresh plaintext is in hand and the unreadable old ciphertext is
+              // worthless -- drop it and mint a new key (see the helper). Before
+              // this, a re-paste in a key-orphan state ALWAYS died here: the one
+              // recovery path the popup offers was unreachable in the only state
+              // that shows it (the recurring lead-lockout loop).
+              await _cryptClearOrphanedCiphertext();
+              try {
+                encBlob = await _cryptEncrypt(candidate);
+              } catch (encErr2) {
+                return { ok: false, status: 0, error: 'token encryption failed: ' + (encErr2 && encErr2.message || encErr2) };
+              }
+              // Settings were rewritten by the clear -- rebuild off that copy so
+              // the dead lead blob is not written back.
+              const fresh = await chrome.storage.local.get('gam_settings');
+              base = { ...((fresh && fresh.gam_settings) || {}) };
             }
             base.workerModToken_encrypted = encBlob;
             delete base.workerModToken; // plaintext removed — encryption is canonical
@@ -3433,8 +3489,18 @@ const RPC_HANDLERS = {
             try {
               base.leadModToken_encrypted = await _cryptEncrypt(candidate);
             } catch (encErr) {
-              // No plaintext fallback — surface the error so the caller knows.
-              return { ok: false, status: 0, error: 'lead token encryption failed: ' + (encErr && encErr.message || encErr) };
+              if (!(encErr && encErr.isKeyOrphan)) {
+                // No plaintext fallback — surface the error so the caller knows.
+                return { ok: false, status: 0, error: 'lead token encryption failed: ' + (encErr && encErr.message || encErr) };
+              }
+              // v10.50.5 (lockout fix): validated lead token in hand -- see
+              // _cryptClearOrphanedCiphertext.
+              await _cryptClearOrphanedCiphertext();
+              try {
+                base.leadModToken_encrypted = await _cryptEncrypt(candidate);
+              } catch (encErr2) {
+                return { ok: false, status: 0, error: 'lead token encryption failed: ' + (encErr2 && encErr2.message || encErr2) };
+              }
             }
             const nowMs = Date.now();
             base.leadModToken_issued_at = nowMs;

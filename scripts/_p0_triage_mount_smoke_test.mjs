@@ -37,6 +37,7 @@ function makeLog({ spans = [], dataset = {}, anchor = null } = {}) {
 
 function run(logs) {
   const added = [];
+  const triggers = [];
   const stubTrySelectAll = () => logs;
   const stubRosterAdd = (u, j, ip) => { added.push({ u, j, ip }); return true; };
   const stubApplyAutoDR = () => {};
@@ -50,10 +51,12 @@ function run(logs) {
   // harness keeps exercising extraction + mount, not burst detection.
   const stubDetectRegistrationBursts = () => [];
   const scrapeCurrentPage = new Function(
-    'trySelectAll', 'rosterAdd', 'applyAutoDeathRowRules', 'getSetting', 'detectRegistrationBursts',
+    'trySelectAll', 'rosterAdd', 'applyAutoDeathRowRules', 'getSetting', 'detectRegistrationBursts', 'scheduleClusterAutoBan',
     fnSrc + '\n return scrapeCurrentPage;'
-  )(stubTrySelectAll, stubRosterAdd, stubApplyAutoDR, stubGetSetting, stubDetectRegistrationBursts);
+  )(stubTrySelectAll, stubRosterAdd, stubApplyAutoDR, stubGetSetting, stubDetectRegistrationBursts, trigger => triggers.push(trigger));
   const count = scrapeCurrentPage();
+  ck('cluster check scheduled only for new registrations',
+    JSON.stringify(triggers) === JSON.stringify(count ? ['ingest'] : []));
   return { count, added };
 }
 
